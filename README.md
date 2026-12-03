@@ -1,6 +1,6 @@
 # aria2-gtkGUI
 
-A download manager for Linux built on [aria2](https://aria2.github.io/), written in Python with GTK4 and libadwaita. The whole app is a single file, `aria2gtk.py`.
+A download manager for Linux and Windows built on [aria2](https://aria2.github.io/), written in Python with GTK4 and libadwaita. The whole app is a single file, `aria2gtk.py`.
 
 ![Aria2 GTK downloading four files](screenshots/main.png)
 
@@ -38,7 +38,8 @@ At every start the app checks:
 If something is missing or too old, it says what and gives the command for your system, for
 example `sudo pacman -S --needed mktorrent` on Arch or `sudo apt install aria2` on Debian.
 Fedora, openSUSE, Alpine, Void and Gentoo are detected too, and `sudo` is left out when running
-as root.
+as root. On Windows, it gives MSYS2 `pacman` commands, or `winget` commands for Windows' own
+Python.
 
 Where it shows:
 - **Window:** a dialog with a **Copy Command** button.
@@ -71,6 +72,44 @@ update-desktop-database ~/.local/share/applications
 ```
 
 The window uses the same icon even without installing it.
+
+## Windows
+
+The same files run on Windows 10 and 11. GTK 4 and libadwaita for Windows come from
+[MSYS2](https://www.msys2.org/).
+
+**The desktop app (window, tray icon, everything above):**
+
+1. Install MSYS2, e.g. with `winget install MSYS2.MSYS2`.
+2. In the **MSYS2 UCRT64** shell, install the pieces:
+
+   ```bash
+   pacman -S --needed mingw-w64-ucrt-x86_64-aria2 mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-python-cairo mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita
+   ```
+3. Start it by double-clicking `aria2gtk.cmd`, or run `python aria2gtk.py` in that shell.
+   The launcher looks for MSYS2 in `C:\msys64` (set `MSYS2_ROOT` if it is elsewhere).
+4. In **Preferences → General → Windows**, turn on **Start Menu and Download Links**. That
+   adds a Start menu entry and opens magnet links and `.torrent` / `.metalink` files with the
+   app. It applies to your Windows user only, and turning it off removes it again.
+
+How it differs on Windows:
+- **Tray:** a notification-area icon. Left-click shows or hides the window; right-click has
+  the menu.
+- **Start With the Desktop:** uses your user's `Run` registry entry.
+- **One window:** a magnet link or torrent opened while the app runs goes to the window you
+  already have.
+- **Create tab:** `mktorrent` doesn't exist for Windows, so the app's built-in torrent maker
+  is used.
+
+**Only the web UI (no MSYS2):** install Python and aria2 with
+`winget install Python.Python.3.13 aria2.aria2`, then run:
+
+```bat
+py aria2gtk.py --headless --dir %USERPROFILE%\Downloads
+```
+
+Instead of installing aria2, you can also put `aria2c.exe` next to `aria2gtk.py`. Settings
+are kept in `%LOCALAPPDATA%\aria2gtk` (app) and `%LOCALAPPDATA%\aria2gtk-server` (web UI only).
 
 ## Web UI
 

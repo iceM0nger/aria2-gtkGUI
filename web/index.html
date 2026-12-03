@@ -963,12 +963,14 @@ async function openFiles(gid, start) {
     const d = S.rows.get(gid)?.d;
     $("#filesTitle").textContent = d ? d.name : "Choose Files";
     const body = $("#fBody"); body.replaceChildren();
-    const base = d?.dir ? d.dir.replace(/\/$/, "") + "/" : "";
+    const slash = s => (s || "").replace(/\\/g, "/");     // Windows paths use backslashes
+    const base = d?.dir ? slash(d.dir).replace(/\/$/, "") + "/" : "";
     for (const f of files) {
       const len = +f.length || 0, got = +f.completedLength || 0;
       const cb = el("input", { type: "checkbox", "data-i": f.index }); cb.checked = f.selected === "true";
       cb.onchange = sumFiles;
-      const path = (f.path || "").startsWith(base) ? f.path.slice(base.length) : (f.path || f.uris?.[0]?.uri || "");
+      const fp = slash(f.path);
+      const path = base && fp.startsWith(base) ? fp.slice(base.length) : (f.path || f.uris?.[0]?.uri || "");
       body.append(el("tr", {}, el("td", {}, cb), el("td", { text: path, style: "word-break:break-all" }),
         el("td", { class: "num", text: fmtSize(len), style: "text-align:right;white-space:nowrap" }),
         el("td", { class: "num dim", text: len ? pct(got / len) : "", style: "text-align:right" })));

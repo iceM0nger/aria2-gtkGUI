@@ -10,7 +10,10 @@ library is needed, plus aria2:
 
 The first start prints a generated password; change it with --set-password. The page lives in
 web/index.html next to this script. Settings, session and log are in --data
-(default ~/.local/share/aria2gtk-server).
+(default ~/.local/share/aria2gtk-server, on Windows %LOCALAPPDATA%\\aria2gtk-server).
+
+Windows: install Python and aria2 (winget install Python.Python.3.13 aria2.aria2), or put
+aria2c.exe next to this script, then run:  py aria2gtk-server.py --dir %USERPROFILE%\\Downloads
 """
 import argparse
 import base64
@@ -43,7 +46,8 @@ HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
 
 # set in main() from --data; the helpers copied from aria2gtk.py use these names
-DATA_DIR = Path.home() / ".local" / "share" / "aria2gtk-server"
+DATA_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            if sys.platform == "win32" else Path.home() / ".local" / "share") / "aria2gtk-server"
 SESSION = DATA_DIR / "session"
 LOG = DATA_DIR / "aria2.log"
 CONFIG = DATA_DIR / "server.json"
@@ -60,9 +64,12 @@ SEED_FOREVER = "5256000"
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-# ----------------------------------------------------- which Linux this is ---
+# ---------------------------------------------- which system this is ---
 # (the same block is in aria2gtk.py and aria2gtk-server.py: keep them identical)
 
+IS_WINDOWS = sys.platform == "win32"
+# helper programs (aria2c, mktorrent, …) get no console window of their own on Windows
+NO_CONSOLE = {"creationflags": 0x08000000} if IS_WINDOWS else {}      # CREATE_NO_WINDOW
 OS_RELEASE = ("/etc/os-release", "/usr/lib/os-release")
 # family: (install command, update command, {generic name: this family's package})
 # generic names: aria2, mktorrent, python3, gi (PyGObject), cairo (pycairo),
@@ -91,7 +98,16 @@ PACKAGERS = {
         "python3": "dev-lang/python", "gi": "dev-python/pygobject",
         "gi-cairo": "dev-python/pygobject", "cairo": "dev-python/pycairo",
         "gtk4": "gui-libs/gtk", "adw": "gui-libs/libadwaita"}),
+    # Windows with MSYS2 (the GTK build for Windows): names get the shell's prefix, e.g.
+    # mingw-w64-ucrt-x86_64-gtk4; the command runs in the MSYS2 shell
+    "msys2": ("pacman -S --needed", "pacman -Syu", {
+        "python3": "python", "gi": "python-gobject", "gi-cairo": "python-gobject",
+        "cairo": "python-cairo", "gtk4": "gtk4", "adw": "libadwaita"}),
 }
+MSYS2_PREFIX = {"UCRT64": "mingw-w64-ucrt-x86_64-", "CLANG64": "mingw-w64-clang-x86_64-",
+                "CLANGARM64": "mingw-w64-clang-aarch64-", "MINGW64": "mingw-w64-x86_64-"}
+# Windows without MSYS2 (python.org Python): what winget can install
+WINGET = {"aria2": "aria2.aria2", "python3": "Python.Python.3.13", "msys2": "MSYS2.MSYS2"}
 FAMILY_OF = {"arch": "arch", "debian": "debian", "ubuntu": "debian", "fedora": "fedora",
              "rhel": "fedora", "centos": "fedora", "suse": "suse", "opensuse": "suse",
              "alpine": "alpine", "void": "void", "gentoo": "gentoo"}
@@ -99,8 +115,31 @@ GUI_PACKAGES = ("gi", "gi-cairo", "cairo", "gtk4", "adw")
 MIN_GTK, MIN_ADW, MIN_PYTHON = (4, 16), (1, 6), (3, 10)
 
 
+def _windows_info():
+    """Windows 10/11, and whether this Python is MSYS2's (which has GTK) or python.org's."""
+    import platform
+    import sysconfig
+    try:
+        build = int(platform.version().split(".")[2])
+    except (IndexError, ValueError):
+        build = 0
+    name = "Windows 11" if build >= 22000 else f"Windows {platform.release()}"
+    plat = sysconfig.get_platform()              # e.g. mingw_x86_64_ucrt for MSYS2 UCRT64
+    if not plat.startswith("mingw"):
+        return {"name": name, "id": "windows", "family": "windows"}
+    env = os.environ.get("MSYSTEM", "")
+    if env not in MSYS2_PREFIX:
+        env = ("UCRT64" if "ucrt" in plat else
+               ("CLANGARM64" if "aarch64" in plat else "CLANG64") if "clang" in plat
+               else "MINGW64")
+    return {"name": f"{name} (MSYS2 {env})", "id": "windows", "family": "msys2", "msystem": env}
+
+
 def os_info(paths=OS_RELEASE):
-    """{"name": "CachyOS Linux", "id": "cachyos", "family": "arch" or ""} from os-release."""
+    """{"name": "CachyOS Linux", "id": "cachyos", "family": "arch" or ""} from os-release.
+    On Windows: family "msys2" (MSYS2's Python) or "windows" (python.org's)."""
+    if IS_WINDOWS:
+        return _windows_info()
     fields = {}
     for path in paths:
         try:
@@ -123,27 +162,73 @@ def os_info(paths=OS_RELEASE):
 
 
 def _sudo(cmd):
-    return cmd.replace("sudo ", "") if os.geteuid() == 0 else cmd   # root (an LXC): no sudo
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return cmd.replace("sudo ", "") if root else cmd   # root (an LXC): no sudo
 
 
 def install_hint(*packages, info=None):
     """The command that installs these packages here, e.g. "sudo apt install aria2"."""
     info = info or os_info()
+    if info["family"] == "windows":
+        return _winget_hint(packages)
     cmd, _upd, names = PACKAGERS.get(info["family"], (None, None, {}))
     wanted = []
     for p in packages:
         for g in (GUI_PACKAGES if p == "gtk" else (p,)):
             if names.get(g, g) not in wanted:
                 wanted.append(names.get(g, g))
+    if info["family"] == "msys2":
+        pre = MSYS2_PREFIX.get(info.get("msystem"), MSYS2_PREFIX["UCRT64"])
+        return f"{cmd} {' '.join(pre + w for w in wanted)}"
     if not cmd:
         return f"install {', '.join(wanted)} with your package manager"
     return _sudo(f"{cmd} {' '.join(wanted)}")
 
 
+def _winget_hint(packages):
+    """python.org Python on Windows: winget for aria2 and Python; GTK comes with MSYS2."""
+    wanted = {g for p in packages for g in (GUI_PACKAGES if p == "gtk" else (p,))}
+    cmds = [f"winget install {WINGET[p]}" for p in ("aria2", "python3") if p in wanted]
+    gui = sorted(wanted & set(GUI_PACKAGES))
+    if gui:
+        names = PACKAGERS["msys2"][2]
+        pkgs = sorted({MSYS2_PREFIX["UCRT64"] + names.get(g, g) for g in gui + ["python3"]})
+        cmds.append(f"winget install {WINGET['msys2']}  (then in the MSYS2 UCRT64 shell: "
+                    f"pacman -S --needed {' '.join(pkgs)}, and start the app with that "
+                    "shell's python)")
+    return "; ".join(cmds) or "nothing to install"
+
+
 def update_hint(info=None):
     info = info or os_info()
+    if info["family"] == "windows":
+        return "winget upgrade --all"
     upd = PACKAGERS.get(info["family"], (None, None, {}))[1]
     return _sudo(upd) if upd else "update your system with your package manager"
+
+
+def find_aria2c():
+    """aria2c on the PATH, or (Windows) an aria2c.exe next to the app or to python.exe."""
+    exe = shutil.which("aria2c")
+    if not exe and IS_WINDOWS:          # next to the app, or next to MSYS2's python.exe
+        for folder in (os.path.dirname(os.path.realpath(__file__)),
+                       os.path.dirname(sys.executable)):
+            here = os.path.join(folder, "aria2c.exe")
+            if os.path.isfile(here):
+                return here
+    return exe
+
+
+def aria2_ca_args(exe):
+    """MSYS2's aria2c (Windows) doesn't find its CA bundle on its own, so https fails with
+    "unable to get local issuer certificate": point it at the bundle MSYS2 ships."""
+    if IS_WINDOWS and exe:
+        prefix = os.path.dirname(os.path.dirname(exe))          # e.g. C:\msys64\ucrt64
+        for ca in (os.path.join(prefix, "etc", "ssl", "certs", "ca-bundle.crt"),
+                   os.path.join(os.path.dirname(prefix), "usr", "ssl", "certs", "ca-bundle.crt")):
+            if os.path.isfile(ca):
+                return [f"--ca-certificate={ca}"]
+    return []
 
 
 def _ver(t):
@@ -162,12 +247,12 @@ def check_deps(gui=True):
     py = sys.version_info[:3]
     add("Python", "running the app", "core", "python3", _ver(py), py[:2] >= MIN_PYTHON,
         py[:2] < MIN_PYTHON)
-    exe = shutil.which("aria2c")
+    exe = find_aria2c()
     version = ""
     if exe:
         try:
             first = subprocess.run([exe, "--version"], capture_output=True, text=True,
-                                   timeout=5).stdout.split("\n")[0]
+                                   timeout=5, **NO_CONSOLE).stdout.split("\n")[0]
             version = first.split()[-1] if first else ""
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -205,8 +290,10 @@ def check_deps(gui=True):
         else:
             add(f"GTK {_ver(MIN_GTK)}+", "the window", "gui", "gtk4", ok=False)
             add(f"libadwaita {_ver(MIN_ADW)}+", "the GNOME look", "gui", "adw", ok=False)
-        add("mktorrent", "making torrents on the Create tab", "optional", "mktorrent",
-            "yes" if shutil.which("mktorrent") else "", bool(shutil.which("mktorrent")))
+        if not IS_WINDOWS:          # no mktorrent for Windows: the built-in maker is used
+            add("mktorrent", "faster torrent making on the Create tab", "optional",
+                "mktorrent", "yes" if shutil.which("mktorrent") else "",
+                bool(shutil.which("mktorrent")))
     return out
 
 
@@ -1112,7 +1199,7 @@ class Engine:
         trim_log()
         tidy_session(set(self.cfg.pop("drop_gids", [])))
         save_config(self.cfg)
-        exe = shutil.which("aria2c")
+        exe = find_aria2c()
         if not exe:
             raise SystemExit(f"aria2c not found. Install it: {install_hint('aria2')}")
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1132,10 +1219,12 @@ class Engine:
                 f"--listen-port={self.bt_port}", f"--dht-listen-port={self.bt_port}",
                 "--max-connection-per-server=8", "--split=8",
                 "--bt-save-metadata=true", "--bt-load-saved-metadata=true"]
+        args += aria2_ca_args(exe)
         args += [f"--{k}={v}" for k, v in self.cfg.get("aria2", {}).items()
                  if k in GLOBAL_OPTIONS]
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                                     stderr=subprocess.DEVNULL,
+                                     **(NO_CONSOLE or {"start_new_session": True}))
         self.rpc = Aria2(port, secret)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -1282,7 +1371,7 @@ class Engine:
                     fnames.append(e.name)
         except OSError:
             pass
-        return {"base": str(base), "path": str(target.relative_to(base)) if target != base else "",
+        return {"base": str(base), "path": target.relative_to(base).as_posix() if target != base else "",
                 "dirs": sorted(names)[:500], "files": sorted(fnames)[:500]}
 
     def inside(self, path):
@@ -1431,7 +1520,7 @@ class Engine:
     def seed_start(self, s):
         h = s["hash"]
         self.seed_errors.pop(h, None)
-        src = s["source"].rstrip("/")
+        src = os.path.normpath(s["source"]) if s["source"] else ""
         try:
             data = Path(s["torrent"]).read_bytes()
         except OSError:
@@ -1633,7 +1722,8 @@ def slim(d):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # on Windows SO_REUSEADDR lets a second program take over the port: not there
+    allow_reuse_address = sys.platform != "win32"
 
 
 class Handler(BaseHTTPRequestHandler):

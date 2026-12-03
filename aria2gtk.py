@@ -15,6 +15,7 @@ import gzip
 import ipaddress
 import json
 import math
+import platform
 import random
 from collections import deque
 import os
@@ -32,9 +33,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-# ----------------------------------------------------- which Linux this is ---
+# ---------------------------------------------- which system this is ---
 # (the same block is in aria2gtk.py and aria2gtk-server.py: keep them identical)
 
+IS_WINDOWS = sys.platform == "win32"
+# helper programs (aria2c, mktorrent, …) get no console window of their own on Windows
+NO_CONSOLE = {"creationflags": 0x08000000} if IS_WINDOWS else {}      # CREATE_NO_WINDOW
 OS_RELEASE = ("/etc/os-release", "/usr/lib/os-release")
 # family: (install command, update command, {generic name: this family's package})
 # generic names: aria2, mktorrent, python3, gi (PyGObject), cairo (pycairo),
@@ -63,7 +67,16 @@ PACKAGERS = {
         "python3": "dev-lang/python", "gi": "dev-python/pygobject",
         "gi-cairo": "dev-python/pygobject", "cairo": "dev-python/pycairo",
         "gtk4": "gui-libs/gtk", "adw": "gui-libs/libadwaita"}),
+    # Windows with MSYS2 (the GTK build for Windows): names get the shell's prefix, e.g.
+    # mingw-w64-ucrt-x86_64-gtk4; the command runs in the MSYS2 shell
+    "msys2": ("pacman -S --needed", "pacman -Syu", {
+        "python3": "python", "gi": "python-gobject", "gi-cairo": "python-gobject",
+        "cairo": "python-cairo", "gtk4": "gtk4", "adw": "libadwaita"}),
 }
+MSYS2_PREFIX = {"UCRT64": "mingw-w64-ucrt-x86_64-", "CLANG64": "mingw-w64-clang-x86_64-",
+                "CLANGARM64": "mingw-w64-clang-aarch64-", "MINGW64": "mingw-w64-x86_64-"}
+# Windows without MSYS2 (python.org Python): what winget can install
+WINGET = {"aria2": "aria2.aria2", "python3": "Python.Python.3.13", "msys2": "MSYS2.MSYS2"}
 FAMILY_OF = {"arch": "arch", "debian": "debian", "ubuntu": "debian", "fedora": "fedora",
              "rhel": "fedora", "centos": "fedora", "suse": "suse", "opensuse": "suse",
              "alpine": "alpine", "void": "void", "gentoo": "gentoo"}
@@ -71,8 +84,31 @@ GUI_PACKAGES = ("gi", "gi-cairo", "cairo", "gtk4", "adw")
 MIN_GTK, MIN_ADW, MIN_PYTHON = (4, 16), (1, 6), (3, 10)
 
 
+def _windows_info():
+    """Windows 10/11, and whether this Python is MSYS2's (which has GTK) or python.org's."""
+    import platform
+    import sysconfig
+    try:
+        build = int(platform.version().split(".")[2])
+    except (IndexError, ValueError):
+        build = 0
+    name = "Windows 11" if build >= 22000 else f"Windows {platform.release()}"
+    plat = sysconfig.get_platform()              # e.g. mingw_x86_64_ucrt for MSYS2 UCRT64
+    if not plat.startswith("mingw"):
+        return {"name": name, "id": "windows", "family": "windows"}
+    env = os.environ.get("MSYSTEM", "")
+    if env not in MSYS2_PREFIX:
+        env = ("UCRT64" if "ucrt" in plat else
+               ("CLANGARM64" if "aarch64" in plat else "CLANG64") if "clang" in plat
+               else "MINGW64")
+    return {"name": f"{name} (MSYS2 {env})", "id": "windows", "family": "msys2", "msystem": env}
+
+
 def os_info(paths=OS_RELEASE):
-    """{"name": "CachyOS Linux", "id": "cachyos", "family": "arch" or ""} from os-release."""
+    """{"name": "CachyOS Linux", "id": "cachyos", "family": "arch" or ""} from os-release.
+    On Windows: family "msys2" (MSYS2's Python) or "windows" (python.org's)."""
+    if IS_WINDOWS:
+        return _windows_info()
     fields = {}
     for path in paths:
         try:
@@ -95,27 +131,73 @@ def os_info(paths=OS_RELEASE):
 
 
 def _sudo(cmd):
-    return cmd.replace("sudo ", "") if os.geteuid() == 0 else cmd   # root (an LXC): no sudo
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return cmd.replace("sudo ", "") if root else cmd   # root (an LXC): no sudo
 
 
 def install_hint(*packages, info=None):
     """The command that installs these packages here, e.g. "sudo apt install aria2"."""
     info = info or os_info()
+    if info["family"] == "windows":
+        return _winget_hint(packages)
     cmd, _upd, names = PACKAGERS.get(info["family"], (None, None, {}))
     wanted = []
     for p in packages:
         for g in (GUI_PACKAGES if p == "gtk" else (p,)):
             if names.get(g, g) not in wanted:
                 wanted.append(names.get(g, g))
+    if info["family"] == "msys2":
+        pre = MSYS2_PREFIX.get(info.get("msystem"), MSYS2_PREFIX["UCRT64"])
+        return f"{cmd} {' '.join(pre + w for w in wanted)}"
     if not cmd:
         return f"install {', '.join(wanted)} with your package manager"
     return _sudo(f"{cmd} {' '.join(wanted)}")
 
 
+def _winget_hint(packages):
+    """python.org Python on Windows: winget for aria2 and Python; GTK comes with MSYS2."""
+    wanted = {g for p in packages for g in (GUI_PACKAGES if p == "gtk" else (p,))}
+    cmds = [f"winget install {WINGET[p]}" for p in ("aria2", "python3") if p in wanted]
+    gui = sorted(wanted & set(GUI_PACKAGES))
+    if gui:
+        names = PACKAGERS["msys2"][2]
+        pkgs = sorted({MSYS2_PREFIX["UCRT64"] + names.get(g, g) for g in gui + ["python3"]})
+        cmds.append(f"winget install {WINGET['msys2']}  (then in the MSYS2 UCRT64 shell: "
+                    f"pacman -S --needed {' '.join(pkgs)}, and start the app with that "
+                    "shell's python)")
+    return "; ".join(cmds) or "nothing to install"
+
+
 def update_hint(info=None):
     info = info or os_info()
+    if info["family"] == "windows":
+        return "winget upgrade --all"
     upd = PACKAGERS.get(info["family"], (None, None, {}))[1]
     return _sudo(upd) if upd else "update your system with your package manager"
+
+
+def find_aria2c():
+    """aria2c on the PATH, or (Windows) an aria2c.exe next to the app or to python.exe."""
+    exe = shutil.which("aria2c")
+    if not exe and IS_WINDOWS:          # next to the app, or next to MSYS2's python.exe
+        for folder in (os.path.dirname(os.path.realpath(__file__)),
+                       os.path.dirname(sys.executable)):
+            here = os.path.join(folder, "aria2c.exe")
+            if os.path.isfile(here):
+                return here
+    return exe
+
+
+def aria2_ca_args(exe):
+    """MSYS2's aria2c (Windows) doesn't find its CA bundle on its own, so https fails with
+    "unable to get local issuer certificate": point it at the bundle MSYS2 ships."""
+    if IS_WINDOWS and exe:
+        prefix = os.path.dirname(os.path.dirname(exe))          # e.g. C:\msys64\ucrt64
+        for ca in (os.path.join(prefix, "etc", "ssl", "certs", "ca-bundle.crt"),
+                   os.path.join(os.path.dirname(prefix), "usr", "ssl", "certs", "ca-bundle.crt")):
+            if os.path.isfile(ca):
+                return [f"--ca-certificate={ca}"]
+    return []
 
 
 def _ver(t):
@@ -134,12 +216,12 @@ def check_deps(gui=True):
     py = sys.version_info[:3]
     add("Python", "running the app", "core", "python3", _ver(py), py[:2] >= MIN_PYTHON,
         py[:2] < MIN_PYTHON)
-    exe = shutil.which("aria2c")
+    exe = find_aria2c()
     version = ""
     if exe:
         try:
             first = subprocess.run([exe, "--version"], capture_output=True, text=True,
-                                   timeout=5).stdout.split("\n")[0]
+                                   timeout=5, **NO_CONSOLE).stdout.split("\n")[0]
             version = first.split()[-1] if first else ""
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -177,8 +259,10 @@ def check_deps(gui=True):
         else:
             add(f"GTK {_ver(MIN_GTK)}+", "the window", "gui", "gtk4", ok=False)
             add(f"libadwaita {_ver(MIN_ADW)}+", "the GNOME look", "gui", "adw", ok=False)
-        add("mktorrent", "making torrents on the Create tab", "optional", "mktorrent",
-            "yes" if shutil.which("mktorrent") else "", bool(shutil.which("mktorrent")))
+        if not IS_WINDOWS:          # no mktorrent for Windows: the built-in maker is used
+            add("mktorrent", "faster torrent making on the Create tab", "optional",
+                "mktorrent", "yes" if shutil.which("mktorrent") else "",
+                bool(shutil.which("mktorrent")))
     return out
 
 
@@ -229,7 +313,8 @@ def _no_gui_reason():
     global STARTUP_DEPS
     if "--headless" in sys.argv:
         return "--headless was given"
-    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+    if sys.platform.startswith("linux") and not (os.environ.get("WAYLAND_DISPLAY")
+                                                 or os.environ.get("DISPLAY")):
         return "no graphical display (WAYLAND_DISPLAY / DISPLAY are not set)"
     STARTUP_DEPS = check_deps(gui=True)
     if deps_missing(STARTUP_DEPS, ("gui",)):
@@ -279,7 +364,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, PangoCairo  
 # Use the OpenGL renderer so GTK doesn't load Vulkan layers (silences the lsfg-vk
 # warning). GTK 4.18 renamed "ngl" to "gl". GSK_RENDERER=vulkan in the environment
 # overrides this. GTK reads it when the first window is realized, so setting it here works.
-if "GSK_RENDERER" not in os.environ:
+if "GSK_RENDERER" not in os.environ and not IS_WINDOWS:
     os.environ["GSK_RENDERER"] = "gl" if Gtk.get_minor_version() >= 18 else "ngl"
 
 APP_ID = "io.github.aria2gtk"
@@ -655,7 +740,7 @@ class Daemon:
     def start(self, download_dir, options=None, log_level="notice", drop=()):
         trim_log()
         tidy_session(drop)
-        exe = shutil.which("aria2c")
+        exe = find_aria2c()
         if not exe:
             raise FileNotFoundError("aria2c")
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -683,13 +768,14 @@ class Daemon:
             "--console-log-level=error",
             "--summary-interval=0",
         ]
+        args += aria2_ca_args(exe)
         args += [f"--{k}={v}" for k, v in (options or {}).items() if k != "dir"]
         self.proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            **(NO_CONSOLE or {"start_new_session": True}),
         )
         self.rpc = Aria2(port, secret)
         deadline = time.monotonic() + 8
@@ -1066,11 +1152,9 @@ class DownloadRow(Gtk.ListBoxRow):
     def on_folder(self, _btn):
         path = top_path(self.data)
         if os.path.exists(path) and path != self.data.get("dir"):
-            Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(
-                self.win, None, None)
+            show_in_folder(self.win, path)
         else:
-            folder = self.data.get("dir") or DOWNLOADS
-            Gtk.FileLauncher(file=Gio.File.new_for_path(folder)).launch(self.win, None, None)
+            open_folder(self.win, self.data.get("dir") or DOWNLOADS)
 
     def on_remove(self, _btn):
         if self.page == "done" and self.data.get("status") != "complete":
@@ -1409,7 +1493,8 @@ def auto_exp(size):
 def get_torrent_info(path):
     """(full text output, magnet or "") from `aria2c -S`."""
     try:
-        res = subprocess.run(["aria2c", "-S", path], capture_output=True, text=True, timeout=60)
+        res = subprocess.run([find_aria2c() or "aria2c", "-S", path], capture_output=True,
+                             text=True, timeout=60, **NO_CONSOLE)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"Error running aria2c: {exc}", ""
     text = ANSI_RE.sub("", res.stdout + res.stderr)
@@ -1419,14 +1504,47 @@ def get_torrent_info(path):
     return text, ""
 
 
+def open_folder(win, folder):
+    """Open a folder in the file manager (Explorer on Windows)."""
+    if IS_WINDOWS:
+        os.startfile(folder)                    # noqa: S606 (a folder, not a program)
+    else:
+        Gtk.FileLauncher(file=Gio.File.new_for_path(folder)).launch(win, None, None)
+
+
+def show_in_folder(win, path):
+    """Open the folder that holds this file or folder, with it selected."""
+    if IS_WINDOWS:
+        subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+    else:
+        Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(win, None, None)
+
+
+def trim_path(path):
+    """A path without its trailing separator ("/srv/x/" -> "/srv/x", "C:\\x\\" -> "C:\\x")."""
+    return os.path.normpath(path) if path else path
+
+
 def copy_text(widget, text):
     provider = Gdk.ContentProvider.new_for_bytes(
         "text/plain;charset=utf-8", GLib.Bytes.new(text.encode()))
     widget.get_clipboard().set_content(provider)
 
 
+def desktop_autostart_enabled():
+    if IS_WINDOWS:
+        return win_autostart_enabled()
+    return AUTOSTART_FILE.exists()
+
+
 def set_desktop_autostart(enable):
     """Start the app hidden in the tray when you log in."""
+    if IS_WINDOWS:
+        try:
+            win_set_autostart(enable)
+            return True
+        except OSError:
+            return False
     try:
         if enable:
             AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1815,6 +1933,432 @@ class Tray:
             invocation.return_value(GLib.Variant("(aiai)", ([], [])))
         else:
             invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+
+# ---------------------------------------------------------------- Windows ---
+# On Windows there is no D-Bus tray host and no .desktop files: the tray icon goes through
+# Shell_NotifyIcon, and the Start menu shortcut, autostart and the magnet / .torrent handlers
+# live in the current user's registry and Start menu. Only ctypes and winreg are needed.
+
+WIN_ICON = Path(os.path.realpath(__file__)).parent / "icons" / f"{APP_ID}.ico"
+WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_PROGID = "Aria2GTK.File"
+WIN_FILE_TYPES = (".torrent", ".metalink", ".meta4")
+WIN_APP_NAME = "Aria2 GTK"
+
+
+def win_python():
+    """This Python, as pythonw.exe when there is one (no console window)."""
+    quiet = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return quiet if os.path.isfile(quiet) else sys.executable
+
+
+def win_command(*args):
+    """The command line that starts this app, e.g.
+    "C:/msys64/ucrt64/bin/pythonw.exe" "C:/.../aria2gtk.py" --hidden."""
+    return " ".join([f'"{win_python()}"', f'"{os.path.realpath(__file__)}"', *args])
+
+
+def win_start_menu_link():
+    return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / \
+        "Microsoft" / "Windows" / "Start Menu" / "Programs" / f"{WIN_APP_NAME}.lnk"
+
+
+def _reg_delete_tree(root, path):
+    import winreg
+    try:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_ALL_ACCESS) as key:
+            while True:
+                try:
+                    child = winreg.EnumKey(key, 0)
+                except OSError:
+                    break
+                _reg_delete_tree(root, f"{path}\\{child}")
+        winreg.DeleteKey(root, path)
+    except FileNotFoundError:
+        pass
+
+
+def _reg_set(path, values):
+    """Create the HKCU key and set its values: {name or "": str or None (REG_NONE)}."""
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+        for name, value in values.items():
+            if value is None:
+                winreg.SetValueEx(key, name, 0, winreg.REG_NONE, b"")
+            else:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+
+
+def _reg_get(path, name=""):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            return winreg.QueryValueEx(key, name)[0]
+    except OSError:
+        return None
+
+
+def win_autostart_enabled():
+    return bool(_reg_get(WIN_RUN_KEY, WIN_APP_NAME))
+
+
+def win_set_autostart(enable):
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+        if enable:
+            winreg.SetValueEx(key, WIN_APP_NAME, 0, winreg.REG_SZ, win_command("--hidden"))
+        else:
+            try:
+                winreg.DeleteValue(key, WIN_APP_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def win_integration_enabled():
+    """True when the magnet / torrent handlers are ours (the shortcut comes with them)."""
+    return _reg_get(rf"Software\Classes\{WIN_PROGID}\shell\open\command") == win_command('"%1"')
+
+
+def _win_assoc_changed():
+    import ctypes
+    ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)   # SHCNE_ASSOCCHANGED
+
+
+def win_set_integration(enable):
+    """Start menu shortcut, plus Aria2 GTK as the handler of magnet links and of .torrent /
+    .metalink files (for this user only). Off removes exactly what this added."""
+    link = win_start_menu_link()
+    classes = r"Software\Classes"
+    cmd = win_command('"%1"')
+    if enable:
+        icon = str(WIN_ICON) if WIN_ICON.is_file() else sys.executable
+        _reg_set(rf"{classes}\{WIN_PROGID}", {"": "Torrent or Metalink file"})
+        _reg_set(rf"{classes}\{WIN_PROGID}\DefaultIcon", {"": icon})
+        _reg_set(rf"{classes}\{WIN_PROGID}\shell\open\command", {"": cmd})
+        for ext in WIN_FILE_TYPES:
+            _reg_set(rf"{classes}\{ext}\OpenWithProgids", {WIN_PROGID: None})
+            if not _reg_get(rf"{classes}\{ext}"):
+                _reg_set(rf"{classes}\{ext}", {"": WIN_PROGID})
+        _reg_set(rf"{classes}\magnet", {"": "URL:Magnet link", "URL Protocol": ""})
+        _reg_set(rf"{classes}\magnet\DefaultIcon", {"": icon})
+        _reg_set(rf"{classes}\magnet\shell\open\command", {"": cmd})
+        # the shortcut: made by PowerShell's WScript.Shell; paths go in through the environment
+        env = dict(os.environ, A2G_LINK=str(link), A2G_ICON=icon,
+                   A2G_TARGET=win_python(),
+                   A2G_ARGS=f'"{os.path.realpath(__file__)}"',
+                   A2G_DIR=str(Path(os.path.realpath(__file__)).parent))
+        script = ("$ErrorActionPreference='Stop';"
+                  "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:A2G_LINK);"
+                  "$s.TargetPath=$env:A2G_TARGET;$s.Arguments=$env:A2G_ARGS;"
+                  "$s.WorkingDirectory=$env:A2G_DIR;$s.IconLocation=$env:A2G_ICON;"
+                  "$s.Description='Downloads and torrents with aria2';$s.Save()")
+        link.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                       env=env, capture_output=True, timeout=30, check=True, **NO_CONSOLE)
+    else:
+        import winreg
+        link.unlink(missing_ok=True)
+        _reg_delete_tree(winreg.HKEY_CURRENT_USER, rf"{classes}\{WIN_PROGID}")
+        for ext in WIN_FILE_TYPES:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{classes}\{ext}\OpenWithProgids",
+                                    0, winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, WIN_PROGID)
+            except OSError:
+                pass
+            if _reg_get(rf"{classes}\{ext}") == WIN_PROGID:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{classes}\{ext}", 0,
+                                    winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, "")
+        if _reg_get(rf"{classes}\magnet\shell\open\command") == cmd:
+            _reg_delete_tree(winreg.HKEY_CURRENT_USER, rf"{classes}\magnet")
+    _win_assoc_changed()
+
+
+# A single app on Windows: GApplication's own check needs D-Bus, which Windows lacks, so the
+# first app listens on a localhost port (with a random token in instance.json) and a second
+# start hands its command line (a magnet link, a .torrent) over to it and exits.
+INSTANCE_FILE = DATA_DIR / "instance.json"
+
+
+def win_forward_to_running(args):
+    """True if an app that is already running took these arguments."""
+    try:
+        info = json.loads(INSTANCE_FILE.read_text())
+        port, token = int(info["port"]), str(info["token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    out = []
+    for a in args:                       # file names are relative to this process's folder
+        if not a.startswith("-") and "://" not in a and not a.lower().startswith("magnet:") \
+                and os.path.exists(a):
+            a = os.path.abspath(a)
+        out.append(a)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+            s.sendall(json.dumps({"token": token, "args": out}).encode() + b"\n")
+            s.settimeout(5)
+            return s.recv(2) == b"ok"
+    except OSError:
+        return False
+
+
+class InstanceDoor:
+    """The first app's side: takes command lines from later starts (Windows only)."""
+
+    def __init__(self, on_args):
+        self.on_args = on_args
+        self.token = secrets.token_hex(16)
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        INSTANCE_FILE.write_text(json.dumps({"port": self.sock.getsockname()[1],
+                                             "token": self.token, "pid": os.getpid()}))
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _addr = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(5)
+                    data = b""
+                    while not data.endswith(b"\n") and len(data) < 1 << 20:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                    msg = json.loads(data)
+                    if not secrets.compare_digest(str(msg.get("token")), self.token):
+                        continue
+                    args = [str(a) for a in msg.get("args", [])]
+                    conn.sendall(b"ok")
+                except (OSError, ValueError, AttributeError):
+                    continue
+            GLib.idle_add(lambda a=args: self.on_args(a) and False)
+
+    def close(self):
+        try:
+            self.sock.close()
+            if json.loads(INSTANCE_FILE.read_text()).get("token") == self.token:
+                INSTANCE_FILE.unlink()
+        except (OSError, ValueError):
+            pass
+
+
+def win_set_window_icons():
+    """Our icon on this app's windows and taskbar button (GTK leaves Python's icon there).
+    Sets it on every top-level window of this process, and on GTK's window class."""
+    if not WIN_ICON.is_file():
+        return
+    import ctypes
+    from ctypes import wintypes as wt
+    u32 = ctypes.WinDLL("user32")
+    u32.LoadImageW.restype = wt.HANDLE
+    u32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int,
+                               wt.UINT]
+    u32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    u32.SetClassLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    icons = {}
+    for which, metric in ((1, 11), (0, 49)):            # ICON_BIG: SM_CXICON, SMALL: SM_CXSMICON
+        size = u32.GetSystemMetrics(metric)
+        icons[which] = u32.LoadImageW(None, str(WIN_ICON), 1, size, size, 0x10)
+    me = os.getpid()
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(hwnd, _lp):
+        pid = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == me and u32.IsWindowVisible(hwnd):
+            for which, icon in icons.items():
+                if icon:
+                    u32.SendMessageW(hwnd, 0x0080, which, icon)            # WM_SETICON
+                    u32.SetClassLongPtrW(hwnd, -14 if which else -34, icon)  # GCLP_HICON(SM)
+        return True
+
+    u32.EnumWindows(each, 0)
+
+
+class WinTray:
+    """Windows notification-area icon with the same API as Tray. Its hidden window and message
+    loop run on their own thread; clicks reach GTK through GLib.idle_add."""
+
+    WM_TRAY = 0x8000 + 1          # WM_APP + 1
+    SHOW, STATUS, QUIT = 1, 2, 4
+
+    def __init__(self, on_toggle, on_quit):
+        self.on_toggle, self.on_quit = on_toggle, on_quit
+        self.available = False
+        self._status = "Starting aria2c…"
+        self._tip = WIN_APP_NAME
+        self._hwnd = None
+        self._lock = threading.Lock()
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), daemon=True).start()
+        ready.wait(3)
+
+    # -- Win32 plumbing
+    def _api(self):
+        import ctypes
+        from ctypes import wintypes as wt
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        s32 = ctypes.WinDLL("shell32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC),
+                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH),
+                        ("lpszMenuName", wt.LPCWSTR), ("lpszClassName", wt.LPCWSTR),
+                        ("hIconSm", wt.HICON)]
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
+                        ("Data4", ctypes.c_ubyte * 8)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT),
+                        ("uFlags", wt.UINT), ("uCallbackMessage", wt.UINT),
+                        ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                        ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD),
+                        ("szInfo", wt.WCHAR * 256), ("uVersion", wt.UINT),
+                        ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                        ("guidItem", GUID), ("hBalloonIcon", wt.HICON)]
+
+        u32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.DefWindowProcW.restype = LRESULT
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = wt.ATOM
+        u32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u32.CreateWindowExW.restype = wt.HWND
+        u32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int,
+                                   ctypes.c_int, wt.UINT]
+        u32.LoadImageW.restype = wt.HANDLE
+        u32.LoadIconW.argtypes = [wt.HINSTANCE, wt.LPVOID]
+        u32.LoadIconW.restype = wt.HICON
+        u32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u32.GetMessageW.restype = wt.BOOL
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        u32.DispatchMessageW.restype = LRESULT
+        u32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.CreatePopupMenu.restype = wt.HMENU
+        u32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+        u32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, wt.HWND, wt.LPVOID]
+        u32.TrackPopupMenu.restype = ctypes.c_int
+        u32.DestroyMenu.argtypes = [wt.HMENU]
+        u32.SetForegroundWindow.argtypes = [wt.HWND]
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        u32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+        u32.RegisterWindowMessageW.restype = wt.UINT
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        s32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        s32.Shell_NotifyIconW.restype = wt.BOOL
+        k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+        k32.GetModuleHandleW.restype = wt.HMODULE
+        return SimpleNamespace(ctypes=ctypes, wt=wt, u32=u32, s32=s32, k32=k32,
+                               WNDPROC=WNDPROC, WNDCLASSEXW=WNDCLASSEXW,
+                               NOTIFYICONDATAW=NOTIFYICONDATAW)
+
+    def _run(self, ready):
+        try:
+            a = self._api()
+            self._a = a
+            hinst = a.k32.GetModuleHandleW(None)
+            self._proc = a.WNDPROC(self._wndproc)          # kept: the window calls it
+            cls = a.WNDCLASSEXW(cbSize=a.ctypes.sizeof(a.WNDCLASSEXW), lpfnWndProc=self._proc,
+                                hInstance=hinst, lpszClassName="Aria2GtkTray")
+            a.u32.RegisterClassExW(a.ctypes.byref(cls))
+            self._taskbar_created = a.u32.RegisterWindowMessageW("TaskbarCreated")
+            self._hwnd = a.u32.CreateWindowExW(0, "Aria2GtkTray", WIN_APP_NAME, 0, 0, 0, 0, 0,
+                                               None, None, hinst, None)
+            size = a.u32.GetSystemMetrics(49)                   # SM_CXSMICON
+            self._icon = a.u32.LoadImageW(None, str(WIN_ICON), 1, size, size, 0x10) \
+                if WIN_ICON.is_file() else None                 # IMAGE_ICON, LR_LOADFROMFILE
+            if not self._icon:
+                self._icon = a.u32.LoadIconW(None, a.ctypes.c_void_p(32512))  # IDI_APPLICATION
+            self.available = self._notify(0)                    # NIM_ADD
+        except Exception as exc:  # noqa: BLE001
+            print("tray: could not create the Windows tray icon:", exc, flush=True)
+            ready.set()
+            return
+        ready.set()
+        msg = a.wt.MSG()
+        while a.u32.GetMessageW(a.ctypes.byref(msg), None, 0, 0) > 0:
+            a.u32.TranslateMessage(a.ctypes.byref(msg))
+            a.u32.DispatchMessageW(a.ctypes.byref(msg))
+
+    def _notify(self, action):
+        a = self._a
+        data = a.NOTIFYICONDATAW(cbSize=a.ctypes.sizeof(a.NOTIFYICONDATAW), hWnd=self._hwnd,
+                                 uID=1, uFlags=0x1 | 0x2 | 0x4,    # NIF_MESSAGE|ICON|TIP
+                                 uCallbackMessage=self.WM_TRAY, hIcon=self._icon)
+        data.szTip = (self._tip or WIN_APP_NAME)[:127]
+        with self._lock:
+            return bool(a.s32.Shell_NotifyIconW(action, a.ctypes.byref(data)))
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        a = self._a
+        if msg == self.WM_TRAY:
+            event = lparam & 0xFFFF
+            if event == 0x0202:                                 # WM_LBUTTONUP
+                GLib.idle_add(Tray._safe, self.on_toggle)
+            elif event == 0x0205:                               # WM_RBUTTONUP
+                self._menu(hwnd)
+            return 0
+        if msg == self._taskbar_created:                        # Explorer restarted
+            self.available = self._notify(0) or self._notify(1)   # add, or it is still there
+            return 0
+        if msg == 0x0002:                                       # WM_DESTROY
+            a.u32.PostQuitMessage(0)
+            return 0
+        return a.u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _menu(self, hwnd):
+        a = self._a
+        menu = a.u32.CreatePopupMenu()
+        a.u32.AppendMenuW(menu, 0, self.SHOW, "Show / Hide Window")
+        a.u32.AppendMenuW(menu, 0x1, self.STATUS, self._status)           # MF_GRAYED
+        a.u32.AppendMenuW(menu, 0x800, 0, None)                           # MF_SEPARATOR
+        a.u32.AppendMenuW(menu, 0, self.QUIT, "Quit")
+        pt = a.wt.POINT()
+        a.u32.GetCursorPos(a.ctypes.byref(pt))
+        a.u32.SetForegroundWindow(hwnd)            # so the menu closes when you click away
+        choice = a.u32.TrackPopupMenu(menu, 0x100 | 0x80 | 0x20 | 0x2, pt.x, pt.y, 0, hwnd, None)
+        a.u32.PostMessageW(hwnd, 0, 0, 0)                                 # WM_NULL
+        a.u32.DestroyMenu(menu)
+        if choice == self.SHOW:
+            GLib.idle_add(Tray._safe, self.on_toggle)
+        elif choice == self.QUIT:
+            GLib.idle_add(Tray._safe, self.on_quit)
+
+    # -- the same public API as Tray
+    def set_status(self, text, tooltip):
+        self._status = text
+        tip = f"{WIN_APP_NAME}\n{tooltip}" if tooltip else WIN_APP_NAME
+        if tip != self._tip and self.available:
+            self._tip = tip
+            self._notify(1)                                             # NIM_MODIFY
+        self._tip = tip
+
+    def close(self):
+        if self._hwnd and self.available:
+            self._notify(2)                                             # NIM_DELETE
+            self._a.u32.PostMessageW(self._hwnd, 0x0010, 0, 0)          # WM_CLOSE
+        self.available = False
 
 
 # ---------------------------------------------------------- share widgets ---
@@ -2375,11 +2919,27 @@ class PreferencesDialog(Adw.PreferencesDialog):
         bg.add(tray)
         desktop = Adw.SwitchRow(title="Start With the Desktop",
                                 subtitle="Starts hidden in the tray when you log in",
-                                active=AUTOSTART_FILE.exists())
+                                active=desktop_autostart_enabled())
         desktop.connect("notify::active", self.on_desktop_autostart)
         bg.add(desktop)
         page.add(bg)
+        if IS_WINDOWS:
+            wg = Adw.PreferencesGroup(title="Windows")
+            integ = Adw.SwitchRow(
+                title="Start Menu and Download Links",
+                subtitle="Adds Aria2 GTK to the Start menu and opens magnet links and "
+                         ".torrent / .metalink files with it (for your user only)",
+                active=win_integration_enabled())
+            integ.connect("notify::active", self.on_windows_integration)
+            wg.add(integ)
+            page.add(wg)
         return page
+
+    def on_windows_integration(self, row, _pspec):
+        try:
+            win_set_integration(row.get_active())
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.add_toast(Adw.Toast(title=f"Could not change it: {exc}"))
 
     def set_app(self, key, value):
         self.win.settings[key] = value
@@ -2434,8 +2994,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         page.add(style)
         look = Adw.PreferencesGroup(
             title="Window",
-            description="Below 100% the desktop shows through the window. "
-                        "With KDE's blur effect on, that gives an acrylic look.")
+            description="Below 100% the desktop shows through the window." + (
+                "" if IS_WINDOWS else " With KDE's blur effect on, that gives an acrylic look."))
         opacity_row = Adw.ActionRow(title="Opacity")
         self.adj = Gtk.Adjustment(lower=30, upper=100, step_increment=1, page_increment=10,
                                   value=round(self.win.settings.get("opacity", 1.0) * 100))
@@ -2464,7 +3024,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         copy.connect("clicked", self.on_copy_id)
         id_row.add_suffix(copy)
         ident.add(id_row)
-        page.add(ident)
+        if not IS_WINDOWS:                  # KDE window rules: not a thing on Windows
+            page.add(ident)
         return page
 
     # -- row builders ---------------------------------------------------------
@@ -3071,7 +3632,7 @@ class SeedingPage(Gtk.Box):
         return seed
 
     def on_add(self, _btn):
-        torrent, source = self.torrent_row.path, self.source_row.path.rstrip("/")
+        torrent, source = self.torrent_row.path, trim_path(self.source_row.path)
         if not torrent or not os.path.isfile(torrent):
             self.win.toast("Choose the .torrent file")
             return
@@ -3105,10 +3666,9 @@ class SeedingPage(Gtk.Box):
             self.save()
 
     def show_folder(self, seed):
-        src = seed["source"].rstrip("/")
+        src = trim_path(seed["source"])
         if os.path.exists(src):
-            Gtk.FileLauncher(file=Gio.File.new_for_path(src)).open_containing_folder(
-                self.win, None, None)
+            show_in_folder(self.win, src)
         else:
             self.win.toast("The original data is not there any more")
 
@@ -3145,7 +3705,7 @@ class SeedingPage(Gtk.Box):
             self.win.toast("aria2c isn't running yet")
             return
         row = seed["row"]
-        torrent, src = seed["torrent"], seed["source"].rstrip("/")
+        torrent, src = seed["torrent"], trim_path(seed["source"])
         if not os.path.isfile(torrent):
             row.set_status("Torrent file not found", False, True)
             return
@@ -3402,12 +3962,9 @@ class CreatePage(Gtk.Box):
         return False
 
     def on_create(self, _btn):
-        src = self.src_row.path.rstrip("/")
+        src = trim_path(self.src_row.path)
         host = self.host_row.get_text().strip()
         port = self.port_row.get_text().strip() or "6969"
-        if not shutil.which("mktorrent"):
-            self.win.toast(f"mktorrent is missing: {install_hint('mktorrent')}")
-            return
         if not src or not os.path.exists(src):
             self.win.toast("Choose a folder or file to share")
             return
@@ -3455,6 +4012,9 @@ class CreatePage(Gtk.Box):
                  f"Hashing {fmt_size(size)} with {fmt_size(1 << exp)} pieces… "
                  "(this can take a while)")
         self._ui(self.log.append, f"Source: {src}\nSize: {fmt_size(size)}  piece: 2^{exp}")
+        if not shutil.which("mktorrent"):
+            self._make_builtin(src, out, trackers, exp, private)
+            return
         cmd = ["mktorrent", "-l", str(exp), "-t", str(min(os.cpu_count() or 2, 20))]
         if private:
             cmd.append("-p")
@@ -3465,7 +4025,8 @@ class CreatePage(Gtk.Box):
         try:
             if os.path.exists(out):
                 os.remove(out)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    **NO_CONSOLE)
         except OSError as exc:
             self._ui(self._done, False, out, src, "", f"Could not start mktorrent: {exc}", private)
             return
@@ -3490,6 +4051,19 @@ class CreatePage(Gtk.Box):
         magnet = get_torrent_info(out)[1] if ok else ""
         self._ui(self._done, ok, out, src, magnet, "" if ok else "mktorrent failed, see the log",
                  private)
+
+    def _make_builtin(self, src, out, trackers, exp, private):
+        """No mktorrent (Windows, or not installed): the web UI's pure-Python maker."""
+        self._ui(self.log.append, "mktorrent is not installed: using the built-in maker")
+        try:
+            data, _hash = torrent_maker().make_torrent(
+                src, trackers, exp, private, lambda f: self._ui(self._set_progress, f))
+            Path(out).write_bytes(data)
+        except Exception as exc:  # noqa: BLE001
+            self._ui(self._done, False, out, src, "", f"Creating the torrent failed: {exc}",
+                     private)
+            return
+        self._ui(self._done, True, out, src, get_torrent_info(out)[1], "", private)
 
     def _set_progress(self, frac):
         self._got_progress = True
@@ -3605,7 +4179,7 @@ class TrackerDialog(Adw.Dialog):
 
         def run(cmd):
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, **NO_CONSOLE)
                 return (r.stdout + r.stderr).strip()
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return f"error: {exc}"
@@ -4447,6 +5021,22 @@ def on_main(fn, *args, timeout=10):
     return box.get("result")
 
 
+_MAKER = None
+
+
+def torrent_maker():
+    """The server module, for its built-in torrent maker (loaded once)."""
+    global _MAKER
+    if _MAKER is None:
+        path = APP_DIR / "aria2gtk-server.py"
+        spec = importlib.util.spec_from_file_location("aria2gtk_maker", path)
+        if not spec or not path.is_file():
+            raise FileNotFoundError(f"{path.name} is missing next to {Path(__file__).name}")
+        _MAKER = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_MAKER)
+    return _MAKER
+
+
 def load_server_module():
     """aria2gtk-server.py (next to this file) holds the web UI's server code; the app reuses
     it with its own aria2c, so the browser page and the headless server stay identical."""
@@ -4919,7 +5509,8 @@ class Window(Adw.ApplicationWindow):
         self.settings = settings
         self.tally = UploadTally(settings.setdefault("uploaded", {}))   # bytes sent per torrent
         self.connect("close-request", self.on_close_request)
-        self.tray = Tray(self.toggle_visible, lambda: app.activate_action("quit", None))
+        self.tray = (WinTray if IS_WINDOWS else Tray)(
+            self.toggle_visible, lambda: app.activate_action("quit", None))
 
         self.toasts = Adw.ToastOverlay()
         self.view = Adw.ToolbarView()
@@ -5643,7 +6234,7 @@ class Window(Adw.ApplicationWindow):
         rpc, gid = self.rpc, d["gid"]
         info_hash = d.get("infoHash") or ""
         name = name_of(d)
-        src = top_path(d).rstrip("/")
+        src = trim_path(top_path(d))
         if not rpc or not info_hash:
             return
         if not os.path.exists(src):
@@ -5862,6 +6453,8 @@ class Window(Adw.ApplicationWindow):
     def show_window(self):
         self.set_visible(True)
         self.present()
+        if IS_WINDOWS:
+            GLib.timeout_add(200, lambda: win_set_window_icons() and False)
         if self.console_window:
             self.console_window.set_visible(True)
         self.hold(False)
@@ -5878,16 +6471,19 @@ class Window(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(5, check)
 
     def on_open_dir(self, *_):
-        folder = self.settings.get("dir", DOWNLOADS)
-        Gtk.FileLauncher(file=Gio.File.new_for_path(folder)).launch(self, None, None)
+        open_folder(self, self.settings.get("dir", DOWNLOADS))
 
 
 # -------------------------------------------------------------------- app ---
 
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        flags = Gio.ApplicationFlags.HANDLES_OPEN
+        if IS_WINDOWS:                     # no D-Bus: InstanceDoor keeps it to one app
+            flags |= Gio.ApplicationFlags.NON_UNIQUE
+        super().__init__(application_id=APP_ID, flags=flags)
         self.daemon = Daemon()
+        self.door = InstanceDoor(self.remote_args) if IS_WINDOWS else None
         self.win = None
         self.start_hidden = False
         self.add_main_option("hidden", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
@@ -5945,7 +6541,17 @@ class App(Adw.Application):
         else:
             self.win.toast("Nothing to download in what was opened")
 
+    def remote_args(self, args):
+        """Windows: a later start's command line (see InstanceDoor)."""
+        files = [Gio.File.new_for_commandline_arg(a) for a in args if not a.startswith("-")]
+        if files:
+            self.open(files, "")
+        elif "--hidden" not in args:
+            self.activate()
+
     def do_shutdown(self):
+        if self.door:
+            self.door.close()
         if self.win:
             self.win.tray.close()
             self.win.web.stop()
@@ -5965,7 +6571,7 @@ class App(Adw.Application):
         info = os_info()
         aria2 = getattr(self.win, "aria2_version", "") if self.win else ""
         debug = (deps_report(check_deps(gui=True), info)
-                 + f"\n\nKernel: {os.uname().release}\naria2 running: {aria2 or 'no'}")
+                 + f"\n\nKernel: {platform.platform()}\naria2 running: {aria2 or 'no'}")
         Adw.AboutDialog(
             application_name="Aria2 GTK",
             application_icon=APP_ID,
@@ -5979,4 +6585,12 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
+    if IS_WINDOWS:
+        if win_forward_to_running(sys.argv[1:]):
+            raise SystemExit(0)          # the running app took it
+        try:                             # the taskbar shows our icon, not python.exe's
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except (OSError, AttributeError):
+            pass
     raise SystemExit(App().run(sys.argv))
