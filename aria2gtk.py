@@ -387,6 +387,30 @@ def fix_magnet(uri):
     return re.sub(r"^magnet:/*", "magnet:", uri, flags=re.IGNORECASE)
 
 
+MAGNET_XT = re.compile(r"(?:^|&)xt(?:\.\d+)?=urn:(btih|btmh):([^&]*)", re.IGNORECASE)
+
+
+def magnet_problem(uri):
+    """Why aria2 can't use this magnet link, or None if it can. (For all of these aria2 itself
+    only says "No URI to download.")"""
+    if not uri.lower().startswith("magnet:"):
+        return None
+    query = uri.split("?", 1)[1] if "?" in uri else ""
+    found = MAGNET_XT.findall(query)
+    v1 = [urllib.parse.unquote(v) for kind, v in found if kind.lower() == "btih"]
+    if not v1:
+        if found:
+            return ("This magnet link only has a BitTorrent v2 hash (btmh), which aria2 can't "
+                    "use. Look for a link with “btih”, or use the .torrent file.")
+        return ("This magnet link has no torrent hash (xt=urn:btih:…). "
+                "Copy it again from the site.")
+    h = v1[0]
+    if re.fullmatch(r"[0-9a-fA-F]{40}", h) or re.fullmatch(r"[A-Za-z2-7]{32}", h):
+        return None
+    return (f"This magnet link is broken: its hash has {len(h)} characters, but needs 40. "
+            "It was probably cut off when it was copied. Copy it again from the site.")
+
+
 SOURCEFORGE_PAGE = re.compile(
     r"^https?://(?:www\.)?sourceforge\.net/projects/([^/?#]+)/files/(.+?)/download/?(?:[?#].*)?$",
     re.IGNORECASE)
@@ -1178,6 +1202,15 @@ class AddDialog(Adw.Dialog):
         if self.paused_row.get_active():
             opts["pause"] = "true"
         links = self.links()
+        broken = [p for p in (magnet_problem(fix_magnet(u)) for u in links) if p]
+        if broken:
+            alert = Adw.AlertDialog(
+                heading="Broken Magnet Link" if len(broken) == 1 else
+                        f"{len(broken)} Broken Magnet Links",
+                body=broken[0])
+            alert.add_response("ok", "OK")
+            alert.present(self)
+            return
         out = self.out_row.get_text().strip()
         try:   # aria2 can't save magnet metadata into a folder that doesn't exist yet
             os.makedirs(self.dir, exist_ok=True)
@@ -1401,7 +1434,7 @@ def set_desktop_autostart(enable):
             AUTOSTART_FILE.write_text(
                 "[Desktop Entry]\nType=Application\nName=Aria2 GTK\n"
                 "Comment=Downloads and torrent seeding in the system tray\n"
-                f'Exec="{script}" --hidden\nIcon=folder-download\nTerminal=false\n'
+                f'Exec="{script}" --hidden\nIcon={APP_ID}\nTerminal=false\n'
                 "X-GNOME-Autostart-enabled=true\n")
         elif AUTOSTART_FILE.exists():
             AUTOSTART_FILE.unlink()
@@ -5464,7 +5497,17 @@ class Window(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def add_calls(self, calls, select=None):
-        """select: optional list parallel to calls of None or (kind, start) to choose files."""
+        """select: optional list parallel to calls of None or (kind, start) to choose files.
+        Broken magnet links are left out with a message saying what's wrong."""
+        select = list(select or [None] * len(calls))
+        keep = []
+        for call, sel in zip(calls, select):
+            if call[0] == "aria2.addUri" and magnet_problem(call[1][0]):
+                self.toast(magnet_problem(call[1][0]))
+                self.console.event(f"Not added: {magnet_problem(call[1][0])}", "ERROR")
+            else:
+                keep.append((call, sel))
+        calls, select = [c for c, _s in keep], [s for _c, s in keep]
         if not calls:
             return
 
@@ -5856,6 +5899,10 @@ class App(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        # the app icon (icons/io.github.aria2gtk.svg) works without installing it
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(
+            str(Path(os.path.realpath(__file__)).parent / "icons"))
+        Gtk.Window.set_default_icon_name(APP_ID)
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(
@@ -5921,7 +5968,7 @@ class App(Adw.Application):
                  + f"\n\nKernel: {os.uname().release}\naria2 running: {aria2 or 'no'}")
         Adw.AboutDialog(
             application_name="Aria2 GTK",
-            application_icon="folder-download-symbolic",
+            application_icon=APP_ID,
             version=VERSION,
             comments=f"Downloads, torrent creation and seeding with aria2c\n"
                      f"Running on {info['name']}",

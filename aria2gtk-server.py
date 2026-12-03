@@ -280,6 +280,30 @@ def fix_magnet(uri):
     return re.sub(r"^magnet:/*", "magnet:", uri, flags=re.IGNORECASE)
 
 
+MAGNET_XT = re.compile(r"(?:^|&)xt(?:\.\d+)?=urn:(btih|btmh):([^&]*)", re.IGNORECASE)
+
+
+def magnet_problem(uri):
+    """Why aria2 can't use this magnet link, or None if it can. (For all of these aria2 itself
+    only says "No URI to download.")"""
+    if not uri.lower().startswith("magnet:"):
+        return None
+    query = uri.split("?", 1)[1] if "?" in uri else ""
+    found = MAGNET_XT.findall(query)
+    v1 = [urllib.parse.unquote(v) for kind, v in found if kind.lower() == "btih"]
+    if not v1:
+        if found:
+            return ("This magnet link only has a BitTorrent v2 hash (btmh), which aria2 can't "
+                    "use. Look for a link with “btih”, or use the .torrent file.")
+        return ("This magnet link has no torrent hash (xt=urn:btih:…). "
+                "Copy it again from the site.")
+    h = v1[0]
+    if re.fullmatch(r"[0-9a-fA-F]{40}", h) or re.fullmatch(r"[A-Za-z2-7]{32}", h):
+        return None
+    return (f"This magnet link is broken: its hash has {len(h)} characters, but needs 40. "
+            "It was probably cut off when it was copied. Copy it again from the site.")
+
+
 SOURCEFORGE_PAGE = re.compile(
     r"^https?://(?:www\.)?sourceforge\.net/projects/([^/?#]+)/files/(.+?)/download/?(?:[?#].*)?$",
     re.IGNORECASE)
@@ -1891,6 +1915,9 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if not re.match(r"^(https?|ftp|sftp|magnet):", uri, re.IGNORECASE):
                 errors.append(f"Not a link: {raw.strip()[:80]}")
+                continue
+            if magnet_problem(uri):
+                errors.append(magnet_problem(uri))
                 continue
             o = dict(opts)
             if uri.lower().startswith("magnet:"):

@@ -61,11 +61,16 @@ or open **About → Troubleshooting**.
 
 `--hidden` starts it in the tray. Files or magnet links given on the command line are added.
 
-To open `.torrent` files and magnet links with it, copy `io.github.aria2gtk.desktop` to `~/.local/share/applications/`. Edit its `Exec=` line to the full path of `aria2gtk.py`, then run:
+To add it to your app menu and taskbar, and to open `.torrent` files and magnet links with it, install the
+launcher and the icon for your user (run this in the folder with `aria2gtk.py`):
 
 ```bash
+install -Dm644 icons/io.github.aria2gtk.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.aria2gtk.svg
+sed "s|^Exec=.*|Exec=$PWD/aria2gtk.py %U|" io.github.aria2gtk.desktop > ~/.local/share/applications/io.github.aria2gtk.desktop
 update-desktop-database ~/.local/share/applications
 ```
+
+The window uses the same icon even without installing it.
 
 ## Web UI
 
