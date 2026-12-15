@@ -44,7 +44,7 @@ OS_RELEASE = ("/etc/os-release", "/usr/lib/os-release")
 # generic names: aria2, mktorrent, python3, gi (PyGObject), cairo (pycairo),
 # gi-cairo (PyGObject's cairo support), gtk4, adw (libadwaita); "gtk" means all GUI pieces
 PACKAGERS = {
-    "arch": ("sudo pacman -S --needed", "sudo pacman -Syu", {
+    "arch": ("pala -S --needed", "pala -Syu", {
         "python3": "python", "gi": "python-gobject", "gi-cairo": "python-gobject",
         "cairo": "python-cairo", "gtk4": "gtk4", "adw": "libadwaita"}),
     "debian": ("sudo apt install", "sudo apt update && sudo apt full-upgrade", {
@@ -368,7 +368,7 @@ if "GSK_RENDERER" not in os.environ and not IS_WINDOWS:
     os.environ["GSK_RENDERER"] = "gl" if Gtk.get_minor_version() >= 18 else "ngl"
 
 APP_ID = "io.github.aria2gtk"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DATA_DIR = Path(GLib.get_user_data_dir()) / "aria2gtk"
 SESSION = DATA_DIR / "session"
 SETTINGS = DATA_DIR / "settings.json"
@@ -1935,6 +1935,247 @@ class Tray:
             invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
 
 
+# ------------------------------------------------------ browser downloads ---
+# The extension in browser/ catches downloads in Chrome-family browsers and in Firefox / Zen
+# and sends them to aria2gtk-host.py (native messaging). The host writes a .a2gcatch file
+# into CATCH_DIR and starts this app with it, so a running app shows the small "Download
+# File?" window and a closed one starts first. The host is registered with each browser by
+# a small manifest (Linux: a file in the browser's folder; Windows: a registry entry).
+
+HOST_NAME = "io.github.aria2gtk"
+HOST_SCRIPT = Path(os.path.realpath(__file__)).parent / "aria2gtk-host.py"
+EXTENSION_DIR = Path(os.path.realpath(__file__)).parent / "browser"
+CHROME_EXTENSION_ID = "afinibpbkjhlednhpheipmahjligcbkl"    # from "key" in browser/manifest.json
+FIREFOX_EXTENSION_ID = "aria2gtk@iceM0nger.github.io"
+CATCH_DIR = DATA_DIR / "catch"
+CATCH_SUFFIX = ".a2gcatch"
+CATCH_SCHEMES = ("http://", "https://", "ftp://")
+# Linux: (browser, its folder in your home, the manifest folder inside it, family)
+LINUX_BROWSERS = [
+    ("Google Chrome", ".config/google-chrome", "NativeMessagingHosts", "chrome"),
+    ("Chrome Beta", ".config/google-chrome-beta", "NativeMessagingHosts", "chrome"),
+    ("Chrome Dev", ".config/google-chrome-unstable", "NativeMessagingHosts", "chrome"),
+    ("Chrome Canary", ".config/google-chrome-canary", "NativeMessagingHosts", "chrome"),
+    ("Chromium", ".config/chromium", "NativeMessagingHosts", "chrome"),
+    ("Brave", ".config/BraveSoftware/Brave-Browser", "NativeMessagingHosts", "chrome"),
+    ("Vivaldi", ".config/vivaldi", "NativeMessagingHosts", "chrome"),
+    ("Microsoft Edge", ".config/microsoft-edge", "NativeMessagingHosts", "chrome"),
+    ("Firefox", ".mozilla", "native-messaging-hosts", "mozilla"),
+    ("Firefox", ".config/mozilla", "native-messaging-hosts", "mozilla"),
+    ("Zen", ".zen", "native-messaging-hosts", "mozilla"),
+    ("LibreWolf", ".librewolf", "native-messaging-hosts", "mozilla"),
+    ("Floorp", ".floorp", "native-messaging-hosts", "mozilla"),
+    ("Waterfox", ".waterfox", "native-messaging-hosts", "mozilla"),
+]
+# Windows: (browser, registry key under HKEY_CURRENT_USER, family)
+WINDOWS_BROWSERS = [
+    ("Chrome", r"Software\Google\Chrome\NativeMessagingHosts", "chrome"),
+    ("Chromium", r"Software\Chromium\NativeMessagingHosts", "chrome"),
+    ("Edge", r"Software\Microsoft\Edge\NativeMessagingHosts", "chrome"),
+    ("Brave", r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts", "chrome"),
+    ("Firefox, Zen, LibreWolf", r"Software\Mozilla\NativeMessagingHosts", "mozilla"),
+]
+WIN_HOST_DIR = DATA_DIR / "native-host"
+
+
+def host_command():
+    """What the browser runs: the host script (Linux), or a .bat that starts it with this
+    Python (Windows, where a manifest can't name a .py)."""
+    if not IS_WINDOWS:
+        return str(HOST_SCRIPT)
+    return str(WIN_HOST_DIR / "aria2gtk-host.bat")
+
+
+def host_manifest(family):
+    m = {"name": HOST_NAME, "description": "Aria2 GTK download catcher",
+         "path": host_command(), "type": "stdio"}
+    if family == "chrome":
+        m["allowed_origins"] = [f"chrome-extension://{CHROME_EXTENSION_ID}/"]
+    else:
+        m["allowed_extensions"] = [FIREFOX_EXTENSION_ID]
+    return m
+
+
+def _linux_manifest_files():
+    """(browser, manifest path, family) for each browser found in your home."""
+    out = []
+    for name, folder, sub, family in LINUX_BROWSERS:
+        base = Path.home() / folder
+        if base.is_dir():
+            out.append((name, base / sub / f"{HOST_NAME}.json", family))
+    return out
+
+
+def browser_hosts_status():
+    """Names of the browsers that are connected to this copy of the app."""
+    names = []
+    if IS_WINDOWS:
+        for name, key, family in WINDOWS_BROWSERS:
+            target = _reg_get(rf"{key}\{HOST_NAME}")
+            if target and Path(target) == WIN_HOST_DIR / f"{family}.json":
+                names.append(name)
+        return names
+    for name, path, _family in _linux_manifest_files():
+        try:
+            if json.loads(path.read_text()).get("path") == host_command() and name not in names:
+                names.append(name)
+        except (OSError, ValueError):
+            pass
+    return names
+
+
+def browser_hosts_install():
+    """Register the host with every browser found. Returns their names."""
+    if IS_WINDOWS:
+        WIN_HOST_DIR.mkdir(parents=True, exist_ok=True)
+        py = Path(sys.executable)
+        py = py.with_name("python.exe") if py.with_name("python.exe").is_file() else py
+        Path(host_command()).write_text(f'@echo off\r\n"{py}" -u "{HOST_SCRIPT}" %*\r\n')
+        for family in ("chrome", "mozilla"):
+            (WIN_HOST_DIR / f"{family}.json").write_text(json.dumps(host_manifest(family),
+                                                                     indent=2))
+        for _name, key, family in WINDOWS_BROWSERS:
+            _reg_set(rf"{key}\{HOST_NAME}", {"": str(WIN_HOST_DIR / f"{family}.json")})
+        return [n for n, _k, _f in WINDOWS_BROWSERS]
+    HOST_SCRIPT.chmod(HOST_SCRIPT.stat().st_mode | 0o111)       # the browser executes it
+    names = []
+    for name, path, family in _linux_manifest_files():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(host_manifest(family), indent=2) + "\n")
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def browser_hosts_remove():
+    """Take the host out of every browser again (only the entries that point at it)."""
+    if IS_WINDOWS:
+        import winreg
+        for _name, key, family in WINDOWS_BROWSERS:
+            if _reg_get(rf"{key}\{HOST_NAME}") == str(WIN_HOST_DIR / f"{family}.json"):
+                _reg_delete_tree(winreg.HKEY_CURRENT_USER, rf"{key}\{HOST_NAME}")
+        for f in ("chrome.json", "mozilla.json", "aria2gtk-host.bat"):
+            (WIN_HOST_DIR / f).unlink(missing_ok=True)
+        return
+    for _name, path, _family in _linux_manifest_files():
+        try:
+            if json.loads(path.read_text()).get("path") == host_command():
+                path.unlink()
+        except (OSError, ValueError):
+            pass
+
+
+def catch_name(item):
+    """The file name a caught download gets by default: the browser's, else the link's."""
+    name = os.path.basename(str(item.get("filename") or "").replace("\\", "/"))
+    if not name:
+        path = urlparse(item.get("url", "")).path
+        name = unquote(path.rstrip("/").rsplit("/", 1)[-1]) if path else ""
+    return safe_file_name(name)
+
+
+def safe_file_name(name):
+    """A plain file name: no folders, and nothing Windows refuses."""
+    name = os.path.basename(str(name).replace("\\", "/")).strip()
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name) if IS_WINDOWS else name.replace("\0", "")
+    return "" if name in (".", "..") else name[:255]
+
+
+def tidy_catch_dir():
+    """Caught downloads nobody picked up (older than a day): the files may hold cookies."""
+    try:
+        for f in CATCH_DIR.glob(f"*{CATCH_SUFFIX}"):
+            if time.time() - f.stat().st_mtime > 86400:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class CatchWindow(Adw.Window):
+    """The small "Download File?" window for a download caught in the browser."""
+
+    def __init__(self, win, item):
+        super().__init__(title="Download File?", default_width=500, resizable=False,
+                         application=win.app)
+        self.win, self.item = win, item
+        self.guess = catch_name(item)
+        url = item["url"]
+        host = urlparse(url).hostname or url
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=6,
+                      margin_bottom=18, margin_start=18, margin_end=18)
+        top = Gtk.Box(spacing=14)
+        ctype, _unsure = Gio.content_type_guess(self.guess or None, None)
+        icon = Gtk.Image(gicon=Gio.content_type_get_icon(ctype), pixel_size=48)
+        top.append(icon)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        text.append(Gtk.Label(label=self.guess or "File from the link", xalign=0, wrap=True,
+                              wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["title-4"],
+                              max_width_chars=40))
+        size = int(item.get("size") or 0)
+        bits = [fmt_size(size) if size > 0 else "size not known yet", host]
+        detail = Gtk.Label(label="  ·  ".join(bits), xalign=0, css_classes=["dim-label"],
+                           ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=50)
+        detail.set_tooltip_text(url)
+        text.append(detail)
+        top.append(text)
+        box.append(top)
+
+        rows = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self.name_row = Adw.EntryRow(title="File Name", text=self.guess)
+        self.name_row.connect("entry-activated", self.on_download)
+        rows.append(self.name_row)
+        self.dir_row = PathRow("Save To", "Choose a folder")
+        self.dir_row.set_path(win.catch_folder())
+        rows.append(self.dir_row)
+        box.append(rows)
+
+        self.dont_ask = Gtk.CheckButton(label="Don't ask again: save to this folder right away")
+        box.append(self.dont_ask)
+        buttons = Gtk.Box(spacing=10, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel", css_classes=["pill"])
+        cancel.connect("clicked", lambda _b: self.close())
+        ok = Gtk.Button(label="Download", css_classes=["pill", "suggested-action"])
+        ok.connect("clicked", self.on_download)
+        buttons.append(cancel)
+        buttons.append(ok)
+        box.append(buttons)
+
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.set_default_widget(ok)
+        self.connect("close-request", self.on_close_request)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, key, _code, _state:
+                     self.close() or True if key == Gdk.KEY_Escape else False)
+        self.add_controller(keys)
+
+    def on_close_request(self, _win):
+        # started by the browser and there is no tray icon: the app must not stay invisible
+        win = self.win
+        GLib.idle_add(lambda: (not win.tray.available and not win.get_visible()
+                               and not win.catch_windows() and win.show_window()) and False)
+        return False
+
+    def on_download(self, *_):
+        name = safe_file_name(self.name_row.get_text())
+        folder = self.dir_row.path or self.win.catch_folder()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            self.dir_row.set_subtitle(GLib.markup_escape_text(f"{folder}: {exc.strerror}"))
+            return
+        # an unchanged guess from the link: let the server's file name win
+        keep_name = name and (name != self.guess or self.item.get("filename"))
+        if self.dont_ask.get_active():
+            self.win.settings["catch_ask"] = False
+            self.win.settings["catch_dir"] = folder
+            save_settings(self.win.settings)
+        self.win.add_caught(self.item, folder, name if keep_name else "")
+        self.close()
+
+
 # ---------------------------------------------------------------- Windows ---
 # On Windows there is no D-Bus tray host and no .desktop files: the tray icon goes through
 # Shell_NotifyIcon, and the Start menu shortcut, autostart and the magnet / .torrent handlers
@@ -2743,6 +2984,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self.add(self.appearance_page())
         self.add(self.storage_page())
         self.add(self.web_page())
+        self.add(self.browser_page())
         self.connect("closed", lambda *_: save_settings(self.win.settings))
 
     # -- pages ----------------------------------------------------------------
@@ -3267,6 +3509,100 @@ class PreferencesDialog(Adw.PreferencesDialog):
     LOG_KINDS = {"live": "This app's aria2c log",
                  "old": "Tail kept from the last trim",
                  "external": "Set in ~/.aria2/aria2.conf, written when you run aria2c yourself"}
+
+    def browser_page(self):
+        page = Adw.PreferencesPage(title="Browser", name="browser",
+                                   icon_name="web-browser-symbolic")
+        s = self.win.settings
+        conn = Adw.PreferencesGroup(
+            title="Catch Browser Downloads",
+            description="Downloads you start in your browser come to this app instead, and "
+                        "the app starts if it isn't running. It takes two steps: connect "
+                        "your browsers here, and add the Aria2 GTK extension to the browser.")
+        self.browser_switch = Adw.SwitchRow(title="Connect Browsers")
+        self.browser_switch.set_active(bool(browser_hosts_status()))
+        self.update_browser_status()
+        self.browser_switch.connect("notify::active", self.on_browser_switch)
+        conn.add(self.browser_switch)
+        if IS_WINDOWS:
+            steps = ("Chrome, Edge, Brave: open chrome://extensions, turn on Developer mode, "
+                     "Load unpacked, and choose this folder.\nFirefox: open about:debugging, "
+                     "This Firefox, Load Temporary Add-on, and choose manifest.json in it.")
+        else:
+            steps = ("Chrome, Chromium, Brave, Edge: open chrome://extensions, turn on "
+                     "Developer mode, Load unpacked, and choose this folder.\nFirefox, Zen, "
+                     "LibreWolf: open about:debugging, This Firefox, Load Temporary Add-on, "
+                     "and choose manifest.json in it.")
+        ext = Adw.ActionRow(title="Browser Extension", subtitle=steps)
+        for icon, tip, cb in (("folder-open-symbolic", "Open the Extension Folder",
+                               lambda _b: open_folder(self.win, str(EXTENSION_DIR))),
+                              ("edit-copy-symbolic", "Copy the Folder's Path",
+                               lambda _b: (copy_text(self, str(EXTENSION_DIR)),
+                                           self.add_toast(Adw.Toast(title="Path copied"))))):
+            btn = Gtk.Button(icon_name=icon, tooltip_text=tip, valign=Gtk.Align.CENTER,
+                             css_classes=["flat"])
+            btn.connect("clicked", cb)
+            ext.add_suffix(btn)
+        conn.add(ext)
+        page.add(conn)
+
+        caught = Adw.PreferencesGroup(title="Caught Downloads")
+        ask = Adw.SwitchRow(title="Ask Before Downloading",
+                            subtitle="A small window shows the file and where it will be "
+                                     "saved, and lets you change both",
+                            active=bool(s.get("catch_ask", True)))
+        ask.connect("notify::active", lambda r, _p: self.set_app("catch_ask", r.get_active()))
+        caught.add(ask)
+        self.catch_dir_row = Adw.ActionRow(title="Save To")
+        self.update_catch_dir()
+        pick = Gtk.Button(icon_name="folder-symbolic", valign=Gtk.Align.CENTER,
+                          tooltip_text="Choose Folder", css_classes=["flat"])
+        pick.connect("clicked", self.on_pick_catch_dir)
+        reset = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER,
+                           tooltip_text="Use the Download Folder", css_classes=["flat"])
+        reset.connect("clicked", lambda _b: (self.set_app("catch_dir", ""),
+                                             self.update_catch_dir()))
+        self.catch_dir_row.add_suffix(pick)
+        self.catch_dir_row.add_suffix(reset)
+        caught.add(self.catch_dir_row)
+        page.add(caught)
+        return page
+
+    def update_browser_status(self):
+        names = browser_hosts_status()
+        self.browser_switch.set_subtitle(
+            "Connected: " + ", ".join(names) + ". Restart the browser after connecting."
+            if names else "Lets the browser extension reach this app")
+
+    def on_browser_switch(self, row, _pspec):
+        try:
+            if row.get_active():
+                if not browser_hosts_install():
+                    self.add_toast(Adw.Toast(title="No supported browser found in your home "
+                                                   "folder"))
+            else:
+                browser_hosts_remove()
+        except OSError as exc:
+            self.add_toast(Adw.Toast(title=f"Could not change it: {exc}"))
+        self.update_browser_status()
+
+    def update_catch_dir(self):
+        own = self.win.settings.get("catch_dir")
+        self.catch_dir_row.set_subtitle(GLib.markup_escape_text(
+            own or f"The download folder ({self.win.settings.get('dir', DOWNLOADS)})"))
+
+    def on_pick_catch_dir(self, _btn):
+        dialog = Gtk.FileDialog(title="Save Caught Downloads To",
+                                initial_folder=Gio.File.new_for_path(self.win.catch_folder()))
+
+        def done(dlg, res):
+            try:
+                self.set_app("catch_dir", dlg.select_folder_finish(res).get_path())
+                self.update_catch_dir()
+            except GLib.Error:
+                pass
+
+        dialog.select_folder(self.win, None, done)
 
     def web_page(self):
         page = Adw.PreferencesPage(title="Web UI", name="web",
@@ -4725,6 +5061,72 @@ def _layout(cr, text, font, w=None):
     return lay
 
 
+NEW_BUILD_DAYS = 3      # the banner says NEW BUILD this long after the app's files change
+
+
+def build_time():
+    """When this copy of the app was built: the newest change to its own files (a git pull,
+    an update or a new download all count). 0 when unknown."""
+    here = Path(os.path.realpath(__file__)).parent
+    files = [Path(os.path.realpath(__file__)), here / "aria2gtk-server.py",
+             here / "aria2gtk-host.py"]
+    for sub_dir in ("web", "browser"):
+        try:
+            files += [f for f in (here / sub_dir).iterdir() if f.is_file()]
+        except OSError:
+            pass
+    newest = 0
+    for f in files:
+        try:
+            newest = max(newest, f.stat().st_mtime)
+        except OSError:
+            pass
+    return newest
+
+
+BUILD_TIME = build_time()
+
+
+def new_build_label():
+    """The date for the NEW BUILD marker, or "" once the build is older than NEW_BUILD_DAYS."""
+    if not BUILD_TIME or not 0 <= time.time() - BUILD_TIME < NEW_BUILD_DAYS * 86400:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(BUILD_TIME))
+
+
+def draw_new_build(cr, x, y, when, t):
+    """A small glowing yellow "NEW BUILD" over the build date."""
+    glow = 0.55 + 0.25 * math.sin(t * 2.0)
+    top = _layout(cr, "NEW BUILD", "Sans Bold 7")
+    tw, th = top.get_pixel_size()
+    pad = 5
+    cr.save()
+    halo = cairo.RadialGradient(x + tw / 2 + pad, y + th / 2, 2, x + tw / 2 + pad, y + th / 2,
+                                tw / 2 + 14)
+    halo.add_color_stop_rgba(0, 1.0, 0.84, 0.2, 0.35 * glow)
+    halo.add_color_stop_rgba(1, 1.0, 0.84, 0.2, 0)
+    cr.set_source(halo)
+    cr.rectangle(x - 14, y - 12, tw + 2 * pad + 28, th + 24)
+    cr.fill()
+    r = (th + 2) / 2
+    left, right, mid = x, x + tw + 2 * pad, y + th / 2
+    cr.new_sub_path()
+    cr.arc(left + r, mid, r, math.pi / 2, 3 * math.pi / 2)
+    cr.arc(right - r, mid, r, -math.pi / 2, math.pi / 2)
+    cr.close_path()
+    cr.set_source_rgba(0.98, 0.80, 0.16, 0.92)
+    cr.fill()
+    cr.set_source_rgba(0.15, 0.10, 0.0, 0.95)
+    cr.move_to(x + pad, y)
+    PangoCairo.show_layout(cr, top)
+    cr.restore()
+    date = _layout(cr, when, "Sans 6.5")
+    dw, _dh = date.get_pixel_size()
+    cr.set_source_rgba(0.98, 0.84, 0.3, 0.85)
+    cr.move_to(x + max(0, (tw + 2 * pad - dw) / 2), y + th + 3)
+    PangoCairo.show_layout(cr, date)
+
+
 def draw_banner(cr, w, h, t, fg, accent, state):
     """Paint the header banner. fg/accent: (r, g, b) 0..1. state: down, up, history,
     particles, active, seeding. Translucent, so the window's acrylic shows through."""
@@ -4877,6 +5279,11 @@ def draw_banner(cr, w, h, t, fg, accent, state):
     lay = _layout(cr, "Aria2 GTK", "Sans Bold 17", text_w)
     cr.move_to(tx, h / 2 - 28)
     PangoCairo.show_layout(cr, lay)
+    when = state.get("new_build", "")
+    if when:
+        title_w = lay.get_pixel_size()[0]
+        draw_new_build(cr, tx + title_w + 12, h / 2 - 27, when, t)
+        cr.set_source_rgba(fr, fgc, fb, 0.96)
     cr.set_source_rgba(fr, fgc, fb, 0.62)
     lay = _layout(cr, "downloads  ·  torrents  ·  seeding", "Sans 9.5", text_w)
     cr.move_to(tx, h / 2 - 2)
@@ -4945,7 +5352,7 @@ class Banner(Gtk.DrawingArea):
         self.state = {"down": 0, "up": 0, "active": 0, "seeding": 0,
                       "history": deque([0] * 90, maxlen=90),
                       "up_history": deque([0] * 90, maxlen=90), "visible_particles": 6,
-                      "particles": []}
+                      "particles": [], "new_build": new_build_label()}
         rnd = random.Random(7)
         for k in range(self.PARTICLES):
             self.state["particles"].append({
@@ -4961,7 +5368,8 @@ class Banner(Gtk.DrawingArea):
 
     def push(self, down, up, active, seeding):
         st = self.state
-        st.update(down=int(down), up=int(up), active=active, seeding=seeding)
+        st.update(down=int(down), up=int(up), active=active, seeding=seeding,
+                  new_build=new_build_label())    # hides by itself after NEW_BUILD_DAYS
         st["history"].append(int(down))
         st["up_history"].append(int(up))
         energy = _speed_energy(st["down"], st["up"])
@@ -5496,6 +5904,7 @@ class Window(Adw.ApplicationWindow):
         self.polling = False
         self.restarting = False
         self.pending_open = None
+        self.pending_catch = []     # caught downloads that came before aria2c was running
         self.tidied = set()            # finished magnet-metadata entries already removed
         self.metadata_checked = set()  # gids already checked for pause-metadata
         self.last_status = {}      # gid -> last seen aria2 status, for console events
@@ -5700,6 +6109,9 @@ class Window(Adw.ApplicationWindow):
             links, paths = self.pending_open
             self.pending_open = None
             self.open_items(links, paths)
+        for caught in self.pending_catch:
+            self.add_caught(*caught)
+        self.pending_catch = []
         if self.started_once or self.settings.get("seed_autostart"):
             self.seeding.resume_wanted()   # after a restart, or "start seeds when app opens"
         self.started_once = True
@@ -5736,6 +6148,52 @@ class Window(Adw.ApplicationWindow):
             self.pending_open = (old_links + links, old_paths + paths)
             return
         AddDialog(self, "\n".join(links), paths).present(self)
+
+    def catch_folder(self):
+        """Where caught browser downloads go: Preferences → Browser, else the download folder."""
+        return self.settings.get("catch_dir") or self.settings.get("dir", DOWNLOADS)
+
+    def catch(self, path):
+        """A download caught in the browser: a file written by aria2gtk-host.py."""
+        p = Path(path)
+        try:
+            if p.parent.resolve() != CATCH_DIR.resolve():
+                raise ValueError("it is not in the app's catch folder")
+            item = json.loads(p.read_text(encoding="utf-8"))
+            if not str(item.get("url", "")).lower().startswith(CATCH_SCHEMES):
+                raise ValueError("no http, https or ftp link in it")
+        except (OSError, ValueError) as exc:
+            self.console.event(f"Caught download not used: {exc}", "ERROR")
+            return
+        finally:
+            if p.parent == CATCH_DIR:
+                p.unlink(missing_ok=True)
+        self.console.event(f"Caught in the browser: {item['url'][:200]}")
+        if self.settings.get("catch_ask", True):
+            CatchWindow(self, item).present()
+        else:
+            self.add_caught(item, self.catch_folder(), safe_file_name(item.get("filename", "")))
+
+    def add_caught(self, item, folder, name):
+        """Start a caught download, with the browser's cookies, referrer and user agent so
+        downloads behind a login work too."""
+        if not self.rpc:
+            self.pending_catch.append((item, folder, name))
+            return
+        opts = {"dir": folder}
+        if name:
+            opts["out"] = name
+        if item.get("cookies"):
+            opts["header"] = [f"Cookie: {item['cookies']}"]
+        if item.get("referrer"):
+            opts["referer"] = item["referrer"]
+        if item.get("userAgent"):
+            opts["user-agent"] = item["userAgent"]
+        self.add_calls([("aria2.addUri", [item["url"]], opts)])
+        if not self.get_visible():
+            note = Gio.Notification.new("Downloading")
+            note.set_body(name or catch_name(item) or item["url"])
+            self.app.send_notification(None, note)
 
     def current_options(self):
         """aria2's live global options, with saved restart-only values on top."""
@@ -6464,7 +6922,9 @@ class Window(Adw.ApplicationWindow):
         self.hold(True)
 
         def check():
-            if not self.tray.available:
+            # a "Download File?" window is up (started by the browser): it shows the main
+            # window itself when it closes
+            if not self.tray.available and not self.catch_windows():
                 self.show_window()
             return False
 
@@ -6472,6 +6932,9 @@ class Window(Adw.ApplicationWindow):
 
     def on_open_dir(self, *_):
         open_folder(self, self.settings.get("dir", DOWNLOADS))
+
+    def catch_windows(self):
+        return [w for w in self.app.get_windows() if isinstance(w, CatchWindow)]
 
 
 # -------------------------------------------------------------------- app ---
@@ -6512,6 +6975,7 @@ class App(Adw.Application):
         self.set_accels_for_action("win.preferences", ["<Control>comma"])
         self.set_accels_for_action("win.console", ["F12"])
         self.set_accels_for_action("window.close", ["<Control>w"])
+        tidy_catch_dir()
 
     def do_activate(self):
         if not self.win:
@@ -6525,7 +6989,22 @@ class App(Adw.Application):
         self.win.show_window()
 
     def do_open(self, files, _n_files, _hint):
-        """Called for `aria2gtk file.torrent` / `aria2gtk magnet:?…`, also from a 2nd launch."""
+        """Called for `aria2gtk file.torrent` / `aria2gtk magnet:?…`, also from a 2nd launch.
+        Downloads caught in the browser (.a2gcatch files) only show the small window."""
+        catches = [f.get_path() for f in files
+                   if f.is_native() and (f.get_path() or "").endswith(CATCH_SUFFIX)]
+        files = [f for f in files
+                 if not (f.is_native() and (f.get_path() or "").endswith(CATCH_SUFFIX))]
+        if catches:
+            if not self.win:                   # started by the browser: stay in the tray
+                self.win = Window(self)
+                self.win.start_daemon()
+                GLib.timeout_add(800, self.win.check_system)
+                self.win.start_hidden()
+            for path in catches:
+                self.win.catch(path)
+            if not files:
+                return
         self.do_activate()
         links, paths = [], []
         for f in files:

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Aria2 GTK",
+  "version": "0.2.0",
+  "description": "Hands downloads from the browser to the Aria2 GTK download manager.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxfahEtHSolt1NV1V02Z9QbKjW7HfSskc+V2TFnlrugX2zW8HLgudDV+5EjQzrl26V4YiigOMUuTkIJMq4xZy+SJa6fv9lo4Dkloy2sRDEMdIo43rJocZ47uMxdpuaSUuVZLt8N3ogJ0MaIKhiZa6OtxDn2GLyI1HvZddje9kqtvH1Ba51VUyjtkTSRHygltW2b3W6OglaR9cY6D/F6jSTpLjrpDgkNn+DTX2PU4nxbx6LFOJcOdKqFx9whwsIpDt6amCOdl8R2nxIp7t5tp/BTC7go4LMAEPvjYy9mZs3Cd23DdreB0IqsQGlS1vC1Nhj67RTZ7USA2rfNqQofmVZwIDAQAB",
+  "icons": {"16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png"},
+  "action": {"default_title": "Aria2 GTK", "default_popup": "popup.html",
+             "default_icon": {"16": "icons/16.png", "32": "icons/32.png"}},
+  "background": {"service_worker": "background.js", "scripts": ["background.js"]},
+  "permissions": ["downloads", "nativeMessaging", "storage", "contextMenus", "cookies"],
+  "host_permissions": ["<all_urls>"],
+  "browser_specific_settings": {
+    "gecko": {"id": "aria2gtk@iceM0nger.github.io", "strict_min_version": "128.0",
+              "data_collection_permissions": {"required": ["none"]}}
+  }
+}

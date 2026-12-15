@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; --accent: #9141ac; }
+  body { font: 13px system-ui, sans-serif; margin: 0; width: 290px; }
+  header { display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+           background: linear-gradient(135deg, #613583, #9141ac); color: #fff; }
+  header img { width: 32px; height: 32px; }
+  header b { font-size: 15px; display: block; }
+  header small { opacity: .85; }
+  main { padding: 10px 14px 14px; display: grid; gap: 10px; }
+  label.row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  input[type=number] { width: 70px; }
+  #status { padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, CanvasText 8%, Canvas); }
+  #status.bad { background: color-mix(in srgb, #c01c28 18%, Canvas); }
+  #grant { display: none; }
+  small.dim { opacity: .7; }
+</style>
+</head>
+<body>
+<header><img src="icons/48.png" alt=""><div><b>Aria2 GTK</b><small>Downloads go to the app</small></div></header>
+<main>
+  <label class="row">Catch downloads <input type="checkbox" id="enabled"></label>
+  <label class="row">Skip files smaller than (MB) <input type="number" id="minSize" min="0" step="1"></label>
+  <small class="dim">Right-click a link → <i>Download with Aria2 GTK</i> works even when catching is off.</small>
+  <div id="status">Checking the app…</div>
+  <button id="grant">Allow cookies for all sites (for downloads behind a login)</button>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>

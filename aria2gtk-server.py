@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, unquote_to_bytes, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
 
@@ -75,7 +75,7 @@ OS_RELEASE = ("/etc/os-release", "/usr/lib/os-release")
 # generic names: aria2, mktorrent, python3, gi (PyGObject), cairo (pycairo),
 # gi-cairo (PyGObject's cairo support), gtk4, adw (libadwaita); "gtk" means all GUI pieces
 PACKAGERS = {
-    "arch": ("sudo pacman -S --needed", "sudo pacman -Syu", {
+    "arch": ("pala -S --needed", "pala -Syu", {
         "python3": "python", "gi": "python-gobject", "gi-cairo": "python-gobject",
         "cairo": "python-cairo", "gtk4": "gtk4", "adw": "libadwaita"}),
     "debian": ("sudo apt install", "sudo apt update && sudo apt full-upgrade", {

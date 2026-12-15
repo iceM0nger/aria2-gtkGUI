@@ -10,17 +10,25 @@ It starts its own private aria2c (JSON-RPC on a random localhost port, with a ra
 
 - **Downloads:** HTTP(S), FTP, Metalink, `.torrent` files and magnet links, in tabs for Downloading, Queued and Finished.
 - **File choice:** pick which files of a torrent or magnet to download before it starts.
-- **Seeding:** keep finished torrents seeding, seed existing folders, and create new torrents with `mktorrent`.
+- **Seeding:** keep finished torrents seeding, seed existing folders, and create new torrents (with `mktorrent`, or a built-in maker when it isn't installed). Seeding rows show the file count, total sent and share ratio.
+- **Broken magnet links:** links that can't work (a bad or missing info hash) are caught before they're added, with an explanation.
+- **Per-torrent speed limits:** right-click a row. Speeds show in Mbit/s too.
 - **Peers window:** clients, speeds, progress and country flags. Flags come from a local database (DB-IP Country Lite), so no peer IP addresses leave your PC.
 - **Console panel:** a dockable live view of aria2's log, colour-coded by level.
 - **Preferences:** the important aria2 options, plus a Storage page that shows large log files and empties them, and automatic updates for the country database.
-- **Desktop integration:** tray icon (StatusNotifierItem), handler for torrent files and magnet links, an animated header banner, adjustable window transparency (blurred by KDE's Better Blur).
+- **Web UI:** watch and control the downloads from a phone or another PC (Preferences → Web UI), with a password. `aria2gtk-server.py` runs the same web UI on a home server without a desktop (Proxmox LXC, NAS). See [Web UI](#web-ui).
+- **Windows 10/11:** the full app runs with MSYS2's GTK, with a tray icon, autostart, Start menu entry and magnet/torrent handler; the web UI also runs on plain Windows Python. See [Windows](#windows).
+- **System check:** at startup it detects your distribution and shows the exact command for anything missing.
+- **Browser downloads:** a browser extension hands downloads to the app, like other download managers do. A small window asks where to save each one, and the app starts if it isn't running. See [Browser downloads](#browser-downloads).
+- **Desktop integration:** tray icon (StatusNotifierItem), handler for torrent files and magnet links, an animated header banner (it shows a small NEW BUILD marker with the date for 3 days after the app's files change), adjustable window transparency (blurred by KDE's Better Blur).
+
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
 | Distribution | Install |
 |---|---|
-| Arch, CachyOS, Manjaro, EndeavourOS | `sudo pacman -S --needed aria2 python-gobject python-cairo gtk4 libadwaita mktorrent` |
+| Arch, CachyOS, Manjaro, EndeavourOS | `pala -S --needed aria2 python-gobject python-cairo gtk4 libadwaita mktorrent` |
 | Debian 13+, Ubuntu 24.04+, Mint | `sudo apt install aria2 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 mktorrent` |
 | Fedora, RHEL-likes | `sudo dnf install aria2 python3-gobject python3-cairo gtk4 libadwaita mktorrent` |
 | openSUSE | `sudo zypper install aria2 python3-gobject python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 mktorrent` |
@@ -36,7 +44,7 @@ At every start the app checks:
   (optional).
 
 If something is missing or too old, it says what and gives the command for your system, for
-example `sudo pacman -S --needed mktorrent` on Arch or `sudo apt install aria2` on Debian.
+example `pala -S --needed mktorrent` on Arch or `sudo apt install aria2` on Debian.
 Fedora, openSUSE, Alpine, Void and Gentoo are detected too, and `sudo` is left out when running
 as root. On Windows, it gives MSYS2 `pacman` commands, or `winget` commands for Windows' own
 Python.
@@ -110,6 +118,21 @@ py aria2gtk.py --headless --dir %USERPROFILE%\Downloads
 
 Instead of installing aria2, you can also put `aria2c.exe` next to `aria2gtk.py`. Settings
 are kept in `%LOCALAPPDATA%\aria2gtk` (app) and `%LOCALAPPDATA%\aria2gtk-server` (web UI only).
+
+## Browser downloads
+
+Downloads you start in the browser can go to Aria2 GTK instead. A small **Download File?** window shows the file name, size and site, and lets you change the name and folder. The folder comes from Preferences → Browser → Save To (empty means the normal download folder). If the app isn't running, the browser starts it: it stays in the tray, and only the small window opens. The browser's cookies, referrer and user agent go with each download, so downloads behind a login work too. Right-click a link or picture → **Download with Aria2 GTK** sends it even when catching is off.
+
+It takes two steps:
+
+1. In the app: **Preferences → Browser → Connect Browsers**. This adds a small file to each browser found in your home folder (Chrome, Chromium, Brave, Vivaldi, Edge, Firefox, Zen, LibreWolf, Floorp, Waterfox; on Windows, registry entries). It lets the extension start `aria2gtk-host.py`. Turning it off removes those files again. Restart the browser afterwards.
+2. Add the extension from the `browser/` folder (the button next to it in Preferences opens it):
+   - **Chrome, Chromium, Brave, Vivaldi, Edge:** open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and choose the `browser` folder.
+   - **Firefox, Zen, LibreWolf:** open `about:debugging`, then **This Firefox** → **Load Temporary Add-on**, and choose `browser/manifest.json`. A temporary add-on is gone after the browser restarts, because Firefox only keeps signed add-ons.
+
+The toolbar button turns catching on and off, shows whether the app is connected, and can skip small files. `blob:` and `data:` downloads, and private windows, stay in the browser.
+
+Browsers installed as Flatpaks can't start programs outside their sandbox, so they can't reach the app.
 
 ## Web UI
 
@@ -192,6 +215,7 @@ Try it on any Linux PC: `./aria2gtk.py --headless --dir ~/Downloads`.
 - `session`: unfinished downloads
 - `aria2.log`: trimmed automatically above 100 MB
 - `torrents/`: copies of added torrents
+- `catch/`: downloads from the browser waiting for the app (readable only by you, since they may hold cookies; leftovers are removed after a day)
 - the country database
 
 Your own `~/.aria2/aria2.conf` is read too. Options you set in Preferences take priority over it.
