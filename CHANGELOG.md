@@ -2,6 +2,14 @@
 
 All notable changes to Aria2 GTK. Dates are in YYYY-MM-DD.
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+- **Lag while a torrent runs:** with the console's log level at Info, aria2 writes thousands of log lines a second, and the console added them one by one, even while hidden. The window then used most of a CPU core and stuttered, and the speeds could stay at 0 bytes/s. Lines now go in as one batch per half second, nothing is drawn while the console is hidden, and old lines are cut from the top instead of redrawing everything (about 49% → 7% of a core with the console hidden).
+- **Banner animation:** it is now drawn by the GPU. The background, graph and text are kept as textures, and the waves glide instead of being repainted, so a wide window on a fast screen no longer costs a CPU core (35% → 9% on a 3440 px, 280 Hz screen). Frames are evenly spaced at about 60 fps on any refresh rate. GTK before 4.10 keeps the cairo banner.
+- **"Could not remove download result" after every restart:** tidying away a magnet link's finished "fetch the torrent info" step no longer shows an error when aria2 already removed it (it goes to the console).
+- The NEW BUILD glow fades out softly instead of ending in a faint box.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
@@ -42,5 +50,6 @@ First release.
 - SourceForge downloads failing with 403; failed downloads no longer come back after a restart.
 - Crash on negative speeds reported by aria2.
 
+[0.2.1]: https://github.com/iceM0nger/aria2-gtkGUI/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/iceM0nger/aria2-gtkGUI/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/iceM0nger/aria2-gtkGUI/releases/tag/v0.1.0

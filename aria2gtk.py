@@ -359,7 +359,10 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, PangoCairo  # noqa: E402
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import (Adw, Gdk, Gio, GLib, GObject, Graphene, Gsk, Gtk,  # noqa: E402
+                           Pango, PangoCairo)
 
 # Use the OpenGL renderer so GTK doesn't load Vulkan layers (silences the lsfg-vk
 # warning). GTK 4.18 renamed "ngl" to "gl". GSK_RENDERER=vulkan in the environment
@@ -368,7 +371,7 @@ if "GSK_RENDERER" not in os.environ and not IS_WINDOWS:
     os.environ["GSK_RENDERER"] = "gl" if Gtk.get_minor_version() >= 18 else "ngl"
 
 APP_ID = "io.github.aria2gtk"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DATA_DIR = Path(GLib.get_user_data_dir()) / "aria2gtk"
 SESSION = DATA_DIR / "session"
 SETTINGS = DATA_DIR / "settings.json"
@@ -5044,11 +5047,20 @@ def _speed_energy(down, up):
     return max(0.0, min(1.0, math.log10(1 + (down + up) / 1024) / 5))
 
 
-def _wave_y(x, h, i, t, energy):
+WAVE_LEN = (340, 450, 560)     # each wave repeats after this many pixels …
+WAVE_SPEED = tuple((1 + 0.35 * i) * WAVE_LEN[i] / 2 / (2 * math.pi) for i in range(3))  # … and glides
+
+
+def _wave_shape(u, h, i, energy):
     amp = (7 + 4 * i) * (0.55 + 0.75 * energy)
     base = h * 0.64 + i * 7
-    return (base + amp * math.sin(x / (170 + 55 * i) * 2 * math.pi + t * (1 + 0.35 * i))
-            + amp * 0.35 * math.sin(x / (61 + 13 * i) + t * 1.7))
+    k = 2 * math.pi * u / WAVE_LEN[i]
+    return base + amp * math.sin(2 * k) + amp * 0.35 * math.sin(k + i * 1.3)
+
+
+def _wave_y(x, h, i, t, energy):
+    """The waves keep their shape and glide left: each is drawn once and slid (GPU banner)."""
+    return _wave_shape(x + WAVE_SPEED[i] * t, h, i, energy)
 
 
 def _layout(cr, text, font, w=None):
@@ -5101,13 +5113,17 @@ def draw_new_build(cr, x, y, when, t):
     tw, th = top.get_pixel_size()
     pad = 5
     cr.save()
-    halo = cairo.RadialGradient(x + tw / 2 + pad, y + th / 2, 2, x + tw / 2 + pad, y + th / 2,
-                                tw / 2 + 14)
+    radius = tw / 2 + 14                 # a soft oval glow that fades out completely
+    cr.translate(x + tw / 2 + pad, y + th / 2)
+    cr.scale(1, 0.5)
+    halo = cairo.RadialGradient(0, 0, 2, 0, 0, radius)
     halo.add_color_stop_rgba(0, 1.0, 0.84, 0.2, 0.35 * glow)
     halo.add_color_stop_rgba(1, 1.0, 0.84, 0.2, 0)
     cr.set_source(halo)
-    cr.rectangle(x - 14, y - 12, tw + 2 * pad + 28, th + 24)
+    cr.arc(0, 0, radius, 0, 2 * math.pi)
     cr.fill()
+    cr.restore()
+    cr.save()
     r = (th + 2) / 2
     left, right, mid = x, x + tw + 2 * pad, y + th / 2
     cr.new_sub_path()
@@ -5127,14 +5143,47 @@ def draw_new_build(cr, x, y, when, t):
     PangoCairo.show_layout(cr, date)
 
 
-def draw_banner(cr, w, h, t, fg, accent, state):
-    """Paint the header banner. fg/accent: (r, g, b) 0..1. state: down, up, history,
-    particles, active, seeding. Translucent, so the window's acrylic shows through."""
+def _stroke_wave(cr, i, x1, accent, y_of):
+    """One wave from x=0 to x1 (y_of(x) gives its height), with a soft glow."""
     ar, ag, ab = accent
-    fr, fgc, fb = fg
-    energy = _speed_energy(state["down"], state["up"])
+    cr.move_to(0, y_of(0))
+    for x in range(10, int(x1) + 11, 10):          # the waves are smooth: 10 px steps do
+        cr.line_to(x, y_of(x))
+    path = cr.copy_path()
+    for width, alpha in ((7, 0.07), (3.5, 0.12), (1.5, 0.55 - 0.14 * i)):
+        cr.new_path()
+        cr.append_path(path)
+        cr.set_source_rgba(ar, ag, ab, alpha)
+        cr.set_line_width(width)
+        # the soft glows don't need fine edges, and they cost the most
+        cr.set_antialias(cairo.ANTIALIAS_FAST if width > 2 else cairo.ANTIALIAS_DEFAULT)
+        cr.stroke()
+    cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
+    cr.new_path()
 
-    # 1. accent wash, fading out to the right and to the bottom
+
+def banner_wave_fade(w):
+    """Where the waves fade behind the title and the speeds: (offset, alpha) stops."""
+    text_end = min(48 + 25 + 20 + 290, w * 0.5)
+    return [(0, 0.55), (min(0.98, 80 / w), 0.30), (min(0.98, text_end / w), 0.30),
+            (min(0.99, (text_end + 120) / w), 1.0), (max(0.0, (w - 260) / w), 1.0), (1, 0.35)]
+
+
+def particle_colour(p, accent):
+    """In = accent (left->right), out = light (right->left)."""
+    ar, ag, ab = accent
+    if p["dir"] > 0:
+        return ar, ag, ab
+    return min(1, ar * 0.4 + 0.6), min(1, ag * 0.4 + 0.6), min(1, ab * 0.4 + 0.6)
+
+
+def particle_glow(p, t):
+    return 0.45 + 0.55 * (0.5 + 0.5 * math.sin(t * 3 + p["phase"]))
+
+
+def banner_background(cr, w, h, accent, state):
+    """Accent wash and the speed history. Returns where the graph and its peak are."""
+    ar, ag, ab = accent
     wash = cairo.LinearGradient(0, 0, w, 0)
     wash.add_color_stop_rgba(0, ar, ag, ab, 0.30)
     wash.add_color_stop_rgba(0.55, ar, ag, ab, 0.10)
@@ -5149,8 +5198,8 @@ def draw_banner(cr, w, h, t, fg, accent, state):
     cr.rectangle(0, 0, w, h)
     cr.fill()
 
-    # 2. speed history behind the speeds (right side): download as a filled area,
-    #    upload as a thin light line on the same scale, so a greedy seed shows at a glance
+    # speed history behind the speeds (right side): download as a filled area,
+    # upload as a thin light line on the same scale, so a greedy seed shows at a glance
     hist = list(state["history"])
     uhist = list(state["up_history"])
     gx0, gx1 = max(w - 320, w * 0.55), w - 12
@@ -5188,36 +5237,20 @@ def draw_banner(cr, w, h, t, fg, accent, state):
         cr.set_dash([4, 3])
         cr.stroke()
         cr.set_dash([])
+    return {"gx0": gx0, "peak": peak, "up_col": up_col}
 
-    # 3+4 drawn into a group, then faded behind the title and the speeds so text stays clear
-    cr.push_group()
 
-    # 3. flowing waves with a soft glow
-    for i in range(3):
-        cr.move_to(0, _wave_y(0, h, i, t, energy))
-        for x in range(6, int(w) + 7, 6):
-            cr.line_to(x, _wave_y(x, h, i, t, energy))
-        path = cr.copy_path()
-        for width, alpha in ((7, 0.07), (3.5, 0.12), (1.5, 0.55 - 0.14 * i)):
-            cr.new_path()
-            cr.append_path(path)
-            cr.set_source_rgba(ar, ag, ab, alpha)
-            cr.set_line_width(width)
-            cr.stroke()
-
-    # 4. particles riding the waves: in = accent (left->right), out = light (right->left)
+def banner_particles(cr, w, h, t, accent, state, energy):
     for p in state["particles"]:
         if p["k"] >= state["visible_particles"]:
             continue
         x = p["x"] * w
         y = _wave_y(x, h, p["wave"], t, energy) + p["dy"]
-        glow = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(t * 3 + p["phase"]))
+        glow = particle_glow(p, t)
         r = p["size"]
-        col = (ar, ag, ab) if p["dir"] > 0 else (min(1, ar * 0.4 + 0.6), min(1, ag * 0.4 + 0.6),
-                                                  min(1, ab * 0.4 + 0.6))
         halo = cairo.RadialGradient(x, y, 0, x, y, r * 4)
-        halo.add_color_stop_rgba(0, *col, 0.55 * glow)
-        halo.add_color_stop_rgba(1, *col, 0)
+        halo.add_color_stop_rgba(0, *particle_colour(p, accent), 0.55 * glow)
+        halo.add_color_stop_rgba(1, *particle_colour(p, accent), 0)
         cr.set_source(halo)
         cr.arc(x, y, r * 4, 0, 2 * math.pi)
         cr.fill()
@@ -5225,20 +5258,15 @@ def draw_banner(cr, w, h, t, fg, accent, state):
         cr.arc(x, y, r * 0.8, 0, 2 * math.pi)
         cr.fill()
 
-    waves = cr.pop_group()
-    text_end = min(48 + 25 + 20 + 290, w * 0.5)
-    mask = cairo.LinearGradient(0, 0, w, 0)
-    mask.add_color_stop_rgba(0, 0, 0, 0, 0.55)
-    mask.add_color_stop_rgba(min(0.98, 80 / w), 0, 0, 0, 0.30)
-    mask.add_color_stop_rgba(min(0.98, text_end / w), 0, 0, 0, 0.30)
-    mask.add_color_stop_rgba(min(0.99, (text_end + 120) / w), 0, 0, 0, 1.0)
-    mask.add_color_stop_rgba(max(0.0, (w - 260) / w), 0, 0, 0, 1.0)
-    mask.add_color_stop_rgba(1, 0, 0, 0, 0.35)
-    cr.set_source(waves)
-    cr.mask(mask)
 
-    # 5. emblem: glowing disc with a download arrow
-    cx, cy, rad = 48, h / 2, 25
+EMBLEM = (48, 25)      # emblem centre x and radius
+
+
+def banner_emblem(cr, h, t, accent, energy):
+    """Glowing disc with a bobbing download arrow."""
+    ar, ag, ab = accent
+    cx, rad = EMBLEM
+    cy = h / 2
     pulse = 0.5 + 0.5 * math.sin(t * 1.6)
     halo = cairo.RadialGradient(cx, cy, rad * 0.6, cx, cy, rad * 2.6)
     halo.add_color_stop_rgba(0, ar, ag, ab, 0.45 + 0.2 * pulse * energy)
@@ -5272,18 +5300,24 @@ def draw_banner(cr, w, h, t, fg, accent, state):
     cr.line_to(cx + 11, cy + 12)
     cr.stroke()
 
-    # 6. title + tagline + counts
+
+def banner_text(cr, w, h, fg, accent, state, t=None):
+    """Title, tagline and counts. The NEW BUILD marker is drawn too when t is given;
+    returns where it goes (x, y), or None."""
+    ar, ag, ab = accent
+    fr, fgc, fb = fg
+    cx, rad = EMBLEM
     tx = cx + rad + 20
     text_w = max(w * 0.5 - tx, 120)
     cr.set_source_rgba(fr, fgc, fb, 0.96)
     lay = _layout(cr, "Aria2 GTK", "Sans Bold 17", text_w)
     cr.move_to(tx, h / 2 - 28)
     PangoCairo.show_layout(cr, lay)
-    when = state.get("new_build", "")
-    if when:
-        title_w = lay.get_pixel_size()[0]
-        draw_new_build(cr, tx + title_w + 12, h / 2 - 27, when, t)
-        cr.set_source_rgba(fr, fgc, fb, 0.96)
+    spot = None
+    if state.get("new_build"):
+        spot = (tx + lay.get_pixel_size()[0] + 12, h / 2 - 27)
+        if t is not None:
+            draw_new_build(cr, *spot, state["new_build"], t)
     cr.set_source_rgba(fr, fgc, fb, 0.62)
     lay = _layout(cr, "downloads  ·  torrents  ·  seeding", "Sans 9.5", text_w)
     cr.move_to(tx, h / 2 - 2)
@@ -5293,35 +5327,41 @@ def draw_banner(cr, w, h, t, fg, accent, state):
     lay = _layout(cr, counts, "Sans Bold 8.5", text_w)
     cr.move_to(tx, h / 2 + 15)
     PangoCairo.show_layout(cr, lay)
+    return spot
 
-    # 8a. peak marker dot, under the speed text so the numbers stay readable
-    if peak and peak[2] > 0:
-        px, py, _value = peak
-        pulse = 0.5 + 0.5 * math.sin(t * 2.4)
-        halo = cairo.RadialGradient(px, py, 0, px, py, 9)
-        halo.add_color_stop_rgba(0, ar, ag, ab, 0.55 + 0.25 * pulse)
-        halo.add_color_stop_rgba(1, ar, ag, ab, 0)
-        cr.set_source(halo)
-        cr.arc(px, py, 9, 0, 2 * math.pi)
-        cr.fill()
-        cr.set_source_rgba(1, 1, 1, 0.95)
-        cr.arc(px, py, 2.4, 0, 2 * math.pi)
-        cr.fill()
 
-    # 7. live speeds, right aligned (upload in the colour of its graph line)
+def banner_peak_dot(cr, peak, accent, t):
+    """Pulsing marker on the highest point of the speed graph."""
+    ar, ag, ab = accent
+    px, py, _value = peak
+    pulse = 0.5 + 0.5 * math.sin(t * 2.4)
+    halo = cairo.RadialGradient(px, py, 0, px, py, 9)
+    halo.add_color_stop_rgba(0, ar, ag, ab, 0.55 + 0.25 * pulse)
+    halo.add_color_stop_rgba(1, ar, ag, ab, 0)
+    cr.set_source(halo)
+    cr.arc(px, py, 9, 0, 2 * math.pi)
+    cr.fill()
+    cr.set_source_rgba(1, 1, 1, 0.95)
+    cr.arc(px, py, 2.4, 0, 2 * math.pi)
+    cr.fill()
+
+
+def banner_speeds(cr, w, h, fg, state, graph):
+    """Live speeds, right aligned (upload in the colour of its graph line), and the peak label
+    next to the peak dot where it fits, else at the graph's bottom left."""
+    fr, fgc, fb = fg
     boxes = []
     for text, font, y, alpha, col in (
             (f"↓ {fmt_speed(state['down'])}", "Sans Bold 15", h / 2 - 24, 0.97, (fr, fgc, fb)),
             (f"↑ {fmt_speed(state['up'])}", "Sans 10.5", h / 2 + 4, 0.75,
-             up_col if state["up"] else (fr, fgc, fb))):
+             graph["up_col"] if state["up"] else (fr, fgc, fb))):
         lay = _layout(cr, text, font)
         tw, th = lay.get_pixel_size()
         cr.set_source_rgba(*col, alpha)
         cr.move_to(w - 24 - tw, y)
         PangoCairo.show_layout(cr, lay)
         boxes.append((w - 24 - tw - 6, y - 2, w, y + th + 2))
-
-    # 8b. peak label, next to the dot where it fits, else at the graph's bottom left
+    peak, gx0 = graph["peak"], graph["gx0"]
     if peak and peak[2] > 0:
         px, py, value = peak
         lay = _layout(cr, f"peak {fmt_size(value)}/s", "Sans Bold 7.5")
@@ -5341,14 +5381,58 @@ def draw_banner(cr, w, h, t, fg, accent, state):
             PangoCairo.show_layout(cr, lay)
 
 
-class Banner(Gtk.DrawingArea):
-    """Animated header banner: accent waves, data particles, emblem and live speeds."""
+def draw_banner(cr, w, h, t, fg, accent, state):
+    """Paint the whole header banner with cairo (the banner for GTK before 4.10).
+    fg/accent: (r, g, b) 0..1. Translucent, so the window's acrylic shows through."""
+    energy = _speed_energy(state["down"], state["up"])
+    graph = banner_background(cr, w, h, accent, state)
+    # waves and particles drawn into a group, then faded behind the title and the speeds
+    cr.push_group()
+    for i in range(3):
+        _stroke_wave(cr, i, w, accent, lambda x, i=i: _wave_y(x, h, i, t, energy))
+    banner_particles(cr, w, h, t, accent, state, energy)
+    waves = cr.pop_group()
+    mask = cairo.LinearGradient(0, 0, w, 0)
+    for off, alpha in banner_wave_fade(w):
+        mask.add_color_stop_rgba(off, 0, 0, 0, alpha)
+    cr.set_source(waves)
+    cr.mask(mask)
+    banner_emblem(cr, h, t, accent, energy)
+    banner_text(cr, w, h, fg, accent, state, t)
+    if graph["peak"] and graph["peak"][2] > 0:
+        banner_peak_dot(cr, graph["peak"], accent, t)
+    banner_speeds(cr, w, h, fg, state, graph)
+
+
+def cairo_texture(surface):
+    """A cairo image surface as a GdkTexture (uploaded to the GPU once, then reused)."""
+    surface.flush()
+    return Gdk.MemoryTexture.new(surface.get_width(), surface.get_height(),
+                                 Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                 GLib.Bytes.new(surface.get_data().tobytes()),
+                                 surface.get_stride())
+
+
+def _rgba(r, g, b, a):
+    c = Gdk.RGBA()
+    c.red, c.green, c.blue, c.alpha = r, g, b, a
+    return c
+
+
+def _stop(offset, r, g, b, a):
+    s = Gsk.ColorStop()
+    s.offset, s.color = offset, _rgba(r, g, b, a)
+    return s
+
+
+class BannerClock:
+    """State, speeds and frame pacing shared by both banners."""
 
     HEIGHT = 92
     PARTICLES = 36
+    FPS = 60          # redraws per second; on faster screens every Nth refresh is drawn
 
-    def __init__(self):
-        super().__init__(content_height=self.HEIGHT, hexpand=True)
+    def setup(self):
         self.state = {"down": 0, "up": 0, "active": 0, "seeding": 0,
                       "history": deque([0] * 90, maxlen=90),
                       "up_history": deque([0] * 90, maxlen=90), "visible_particles": 6,
@@ -5360,8 +5444,11 @@ class Banner(Gtk.DrawingArea):
                 "size": rnd.uniform(1.2, 2.4), "speed": rnd.uniform(0.04, 0.10),
                 "phase": rnd.uniform(0, 6.3), "dir": 1 if k % 4 else -1})
         self.t = 0.0
-        self.last = None
-        self.set_draw_func(self.on_draw)
+        self.version = 0             # bumped when the speeds change: cached layers are redrawn
+        self.last = None             # frame time of the last redraw
+        self.last_tick = None        # frame time of the last screen refresh
+        self.refresh = 1 / 60        # seconds between screen refreshes, measured
+        self.ticks = 0
         self.add_tick_callback(self.on_tick)
         Adw.StyleManager.get_default().connect("notify::accent-color-rgba",
                                                lambda *_: self.queue_draw())
@@ -5374,15 +5461,22 @@ class Banner(Gtk.DrawingArea):
         st["up_history"].append(int(up))
         energy = _speed_energy(st["down"], st["up"])
         st["visible_particles"] = int(6 + (self.PARTICLES - 6) * energy)
+        self.version += 1
         self.queue_draw()
 
     def on_tick(self, _widget, clock):
         now = clock.get_frame_time() / 1e6
+        if self.last_tick is not None and 0 < now - self.last_tick < 0.1:
+            self.refresh += (now - self.last_tick - self.refresh) * 0.1
+        self.last_tick = now
+        # draw every Nth refresh, so frames stay evenly spaced: 60 Hz → each one,
+        # 144 Hz → every 2nd, 280 Hz → every 5th (a time threshold drifts and stutters)
+        self.ticks += 1
+        if self.ticks % max(1, round(1 / (self.FPS * self.refresh))):
+            return True
         if self.last is None:
             self.last = now
         dt = now - self.last
-        if dt < 1 / 30:                       # ~30 fps is plenty for this
-            return True
         self.last = now
         if not Gtk.Settings.get_default().get_property("gtk-enable-animations"):
             return True
@@ -5394,12 +5488,150 @@ class Banner(Gtk.DrawingArea):
         self.queue_draw()
         return True
 
-    def on_draw(self, _area, cr, w, h):
-        sm = Adw.StyleManager.get_default()
-        acc = sm.get_accent_color_rgba()
+    def colours(self):
+        acc = Adw.StyleManager.get_default().get_accent_color_rgba()
         fg = self.get_color()
-        draw_banner(cr, w, h, self.t, (fg.red, fg.green, fg.blue),
-                    (acc.red, acc.green, acc.blue), self.state)
+        return (fg.red, fg.green, fg.blue), (acc.red, acc.green, acc.blue)
+
+
+class CairoBanner(Gtk.DrawingArea, BannerClock):
+    """Animated header banner painted with cairo every frame (GTK before 4.10)."""
+
+    def __init__(self):
+        super().__init__(content_height=self.HEIGHT, hexpand=True)
+        self.setup()
+        self.set_draw_func(self.on_draw)
+
+    def on_draw(self, _area, cr, w, h):
+        fg, accent = self.colours()
+        draw_banner(cr, w, h, self.t, fg, accent, self.state)
+
+
+class GpuBanner(Gtk.Widget, BannerClock):
+    """Animated header banner: accent waves, data particles, emblem and live speeds.
+
+    Only small parts are painted each frame. The background, graph and text change once a
+    second and are kept as GPU textures; each wave is drawn once and slid sideways by the
+    GPU. Painting everything with cairo every frame cost a CPU core on wide, fast screens."""
+
+    def __init__(self):
+        super().__init__(hexpand=True)
+        self.set_size_request(-1, self.HEIGHT)
+        self.setup()
+        self._layers = (None, None, None, None)      # key, background, text, graph
+        self._waves = {}                             # wave -> (key, texture)
+        self._stops = {}
+        self._rect = Graphene.Rect()
+        self._point = Graphene.Point()
+        self.connect("notify::scale-factor", lambda *_: self.queue_draw())
+
+    def _surface(self, w, h, scale):
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, math.ceil(w * scale)),
+                               max(1, math.ceil(h * scale)))
+        s.set_device_scale(scale, scale)
+        return s
+
+    def _rect_at(self, x, y, w, h):
+        return self._rect.init(x, y, w, h)
+
+    def layers(self, w, h, scale, fg, accent):
+        key = (w, h, scale, fg, accent, self.version, self.state.get("new_build"))
+        if self._layers[0] != key:
+            back = self._surface(w, h, scale)
+            graph = banner_background(cairo.Context(back), w, h, accent, self.state)
+            front = self._surface(w, h, scale)
+            cr = cairo.Context(front)
+            spot = banner_text(cr, w, h, fg, accent, self.state)
+            banner_speeds(cr, w, h, fg, self.state, graph)
+            graph["new_build"] = spot
+            self._layers = (key, cairo_texture(back), cairo_texture(front), graph)
+        return self._layers[1:]
+
+    def wave(self, i, w, h, scale, accent, energy):
+        key = (w, h, scale, accent, round(energy, 2))
+        cached = self._waves.get(i)
+        if not cached or cached[0] != key:
+            length = w + WAVE_LEN[i]
+            s = self._surface(length, h, scale)
+            _stroke_wave(cairo.Context(s), i, length, accent,
+                         lambda u: _wave_shape(u, h, i, energy))
+            cached = self._waves[i] = (key, cairo_texture(s))
+        return cached[1]
+
+    def stops(self, colour, alpha):
+        """Halo colour stops, a few dozen brightness steps kept for reuse."""
+        key = (colour, round(alpha * 24))
+        if key not in self._stops:
+            if len(self._stops) > 600:
+                self._stops.clear()
+            a = key[1] / 24
+            self._stops[key] = [_stop(0, *colour, a), _stop(1, *colour, 0)]
+        return self._stops[key]
+
+    def do_snapshot(self, snap):
+        w, h = self.get_width(), self.get_height()
+        if w <= 0 or h <= 0:
+            return
+        scale = self.get_scale_factor()
+        fg, accent = self.colours()
+        st, t = self.state, self.t
+        energy = _speed_energy(st["down"], st["up"])
+        back, front, graph = self.layers(w, h, scale, fg, accent)
+        snap.append_texture(back, self._rect_at(0, 0, w, h))
+
+        # waves and particles, faded behind the title and the speeds
+        snap.push_mask(Gsk.MaskMode.ALPHA)
+        snap.append_linear_gradient(self._rect_at(0, 0, w, h), Graphene.Point().init(0, 0),
+                                    Graphene.Point().init(w, 0),
+                                    [_stop(off, 0, 0, 0, a) for off, a in banner_wave_fade(w)])
+        snap.pop()
+        snap.push_clip(self._rect_at(0, 0, w, h))
+        for i in range(3):
+            shift = (WAVE_SPEED[i] * t) % WAVE_LEN[i]
+            snap.append_texture(self.wave(i, w, h, scale, accent, energy),
+                                self._rect_at(-shift, 0, w + WAVE_LEN[i], h))
+        for p in st["particles"]:
+            if p["k"] >= st["visible_particles"]:
+                continue
+            x = p["x"] * w
+            y = _wave_y(x, h, p["wave"], t, energy) + p["dy"]
+            glow = particle_glow(p, t)
+            r = p["size"] * 4
+            centre = self._point.init(x, y)
+            snap.append_radial_gradient(self._rect_at(x - r, y - r, 2 * r, 2 * r), centre,
+                                        r, r, 0, 1, self.stops(particle_colour(p, accent),
+                                                               0.55 * glow))
+            core = p["size"] * 0.8 + 0.6                 # a solid dot with a soft edge
+            snap.append_radial_gradient(self._rect_at(x - core, y - core, 2 * core, 2 * core),
+                                        centre, core, core, 0, 1,
+                                        self.stops_core(0.85 * glow))
+        snap.pop()
+        snap.pop()
+
+        # small animated parts, painted each frame
+        cr = snap.append_cairo(self._rect_at(0, 0, EMBLEM[0] + EMBLEM[1] * 2.6 + 2, h))
+        banner_emblem(cr, h, t, accent, energy)
+        peak = graph["peak"]
+        if peak and peak[2] > 0:
+            cr = snap.append_cairo(self._rect_at(peak[0] - 10, peak[1] - 10, 20, 20))
+            banner_peak_dot(cr, peak, accent, t)
+        if graph["new_build"]:
+            x, y = graph["new_build"]
+            cr = snap.append_cairo(self._rect_at(x - 20, y - 20, 120, 56))
+            draw_new_build(cr, x, y, st["new_build"], t)
+        snap.append_texture(front, self._rect_at(0, 0, w, h))
+
+    def stops_core(self, alpha):
+        key = ("core", round(alpha * 24))
+        if key not in self._stops:
+            a = key[1] / 24
+            self._stops[key] = [_stop(0, 1, 1, 1, a), _stop(0.6, 1, 1, 1, a),
+                                _stop(1, 1, 1, 1, 0)]
+        return self._stops[key]
+
+
+# GTK 4.10 added masks; Gtk.Widget snapshots before that can't do the fade
+Banner = GpuBanner if hasattr(Gtk.Snapshot, "push_mask") else CairoBanner
 
 
 # ----------------------------------------------------------------- web ui ---
@@ -5707,6 +5939,9 @@ class ConsolePanel(Gtk.Box):
         self.query = ""
         self.partial = ""
         self.offset = LOG.stat().st_size if LOG.exists() else 0  # this session only
+        self.shown = 0           # lines of self.lines in the text view
+        self.stale = False       # lines came while hidden: redraw when shown
+        self.connect("map", lambda *_: self.stale and self.render())
 
         bar = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=10, margin_end=6)
         bar.append(Gtk.Image(icon_name="utilities-terminal-symbolic"))
@@ -5764,7 +5999,8 @@ class ConsolePanel(Gtk.Box):
             self.offset, self.partial = 0, ""
         if size == self.offset:
             return True
-        start = max(self.offset, size - (1 << 20))   # never more than 1 MiB per tick
+        # never more than 1 MiB per tick; while hidden only the newest part is kept anyway
+        start = max(self.offset, size - ((1 << 20) if self.get_mapped() else (256 << 10)))
         try:
             with open(LOG, "rb") as f:
                 f.seek(start)
@@ -5775,31 +6011,50 @@ class ConsolePanel(Gtk.Box):
         text = self.partial + data.decode("utf-8", "replace")
         lines = text.split("\n")
         self.partial = lines.pop()
+        new = []
         last_level = "NOTICE"
-        for line in lines:
+        for line in lines[-self.MAX_LINES:]:     # Info/Debug: thousands of lines a second
             if not line.strip():
                 continue
             m = LOG_LINE_RE.match(line)
             if m:
                 last_level = m.group(2).upper()
-                self.add(m.group(1), last_level, m.group(3))
+                new.append((m.group(1), last_level, m.group(3)))
             else:                                    # continuation of a multi-line message
-                self.add("", last_level, line.strip())
+                new.append(("", last_level, line.strip()))
+        self.add_many(new)
         return True
 
     def event(self, text, level="APP"):
-        self.add(time.strftime("%H:%M:%S"), level, text)
+        self.add_many([(time.strftime("%H:%M:%S"), level, text)])
 
     def add(self, stamp, level, text):
-        self.lines.append((stamp, level, text))
-        if len(self.lines) > self.MAX_LINES:
-            del self.lines[:1000]
+        self.add_many([(stamp, level, text)])
+
+    def add_many(self, new):
+        """Add lines in one go: one scroll per batch, nothing drawn while hidden."""
+        if not new:
+            return
+        self.lines.extend(new)
+        drop = max(0, len(self.lines) - self.MAX_LINES)
+        dropped = self.lines[:drop]
+        del self.lines[:drop]
+        if not self.get_mapped():
+            self.stale = True
+            return
+        if self.stale or len(new) > self.MAX_LINES // 2:
             self.render()
             return
-        if self.matches(stamp, level, text):
-            self.insert(stamp, level, text)
-            if self.follow.get_active():
-                self.scroll_end()
+        gone = sum(1 for line in dropped if self.matches(*line)) if self.query else len(dropped)
+        gone = min(gone, self.shown)
+        if gone:                                 # cut the oldest lines from the top
+            self.buf.delete(self.buf.get_start_iter(), self.buf.get_iter_at_line(gone)[1])
+            self.shown -= gone
+        shown = [line for line in new if self.matches(*line)]
+        self.insert_many(shown)
+        self.shown += len(shown)
+        if self.follow.get_active():
+            self.scroll_end()
 
     # -- output
 
@@ -5817,11 +6072,26 @@ class ConsolePanel(Gtk.Box):
         else:
             self.buf.insert(self.buf.get_end_iter(), label + text + "\n")
 
+    def insert_many(self, lines):
+        """Many lines in one call (one call per line was the slow part at Info level)."""
+        if not lines:
+            return
+        esc = GLib.markup_escape_text
+        out = []
+        for stamp, level, text in lines:
+            if stamp:
+                out.append(f'<span foreground="#9a9996">{esc(stamp)} </span>')
+            label = esc((f"{level:<6} " if stamp else " " * 7) + text)
+            colour = LOG_COLORS.get(level)
+            out.append(f'<span foreground="{colour}">{label}</span>\n' if colour else label + "\n")
+        self.buf.insert_markup(self.buf.get_end_iter(), "".join(out), -1)
+
     def render(self):
+        self.stale = False
         self.buf.set_text("")
-        for line in self.lines:
-            if self.matches(*line):
-                self.insert(*line)
+        shown = [line for line in self.lines if self.matches(*line)]
+        self.insert_many(shown)
+        self.shown = len(shown)
         self.scroll_end()
 
     def scroll_end(self):
@@ -5832,6 +6102,7 @@ class ConsolePanel(Gtk.Box):
     def clear(self):
         self.lines.clear()
         self.buf.set_text("")
+        self.shown = 0
 
     def on_filter(self, entry):
         self.query = entry.get_text().strip().lower()
@@ -6258,7 +6529,7 @@ class Window(Adw.ApplicationWindow):
                 if d["gid"] not in self.tidied:
                     self.tidied.add(d["gid"])
                     self.run(lambda g=d["gid"], r=self.rpc:
-                             r.call("aria2.removeDownloadResult", g))
+                             r.call("aria2.removeDownloadResult", g), quiet=True)
                 continue
             if d.get("infoHash") in seed_hashes:
                 seed_items.setdefault(d["infoHash"], d)   # newest first: active, waiting, stopped
@@ -6444,7 +6715,8 @@ class Window(Adw.ApplicationWindow):
                         self.pending_select[new] = {"kind": "torrent", "start": info["start"],
                                                     "misses": 0}
                     if st == "complete":         # tidy away the metadata entry
-                        self.run(lambda g=gid: rpc.call("aria2.removeDownloadResult", g))
+                        self.run(lambda g=gid: rpc.call("aria2.removeDownloadResult", g),
+                                 quiet=True)
                 elif st in ("error", "removed") or (st == "complete" and not d.get("bittorrent")):
                     del self.pending_select[gid]
             elif st == "paused" and d.get("files"):
@@ -6528,8 +6800,9 @@ class Window(Adw.ApplicationWindow):
             n.set_body(name)
             self.app.send_notification(None, n)
 
-    def run(self, fn, done=None):
-        """Run an RPC callable on a worker thread; errors become toasts."""
+    def run(self, fn, done=None, quiet=False):
+        """Run an RPC callable on a worker thread; errors become toasts (only in the console
+        when quiet: for tidying up that may find the entry already gone)."""
         if not self.rpc:
             return
 
@@ -6537,7 +6810,10 @@ class Window(Adw.ApplicationWindow):
             try:
                 result = fn()
             except Exception as e:  # noqa: BLE001
-                GLib.idle_add(self.toast, str(e))
+                if quiet:
+                    GLib.idle_add(lambda: self.console.event(str(e)) and False)
+                else:
+                    GLib.idle_add(self.toast, str(e))
                 return
             if done:
                 GLib.idle_add(lambda: done(result) and False)

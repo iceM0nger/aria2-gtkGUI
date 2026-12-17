@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 IS_WINDOWS = sys.platform == "win32"
 HERE = Path(os.path.realpath(__file__)).parent
 APP = HERE / "aria2gtk.py"
