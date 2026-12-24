@@ -6,6 +6,20 @@ A download manager for Linux and Windows built on [aria2](https://aria2.github.i
 
 It starts its own private aria2c (JSON-RPC on a random localhost port, with a random secret) and controls it over RPC. Unfinished downloads are saved in a session file and resume the next time the app starts.
 
+## Screenshots
+
+| Seeding | Create a torrent |
+|---|---|
+| ![Seeding tab with four torrents, their speeds and share ratios](screenshots/seeding.png) | ![Create tab with the tracker and torrent options](screenshots/create.png) |
+| **Peers** | **Browser downloads** |
+| ![Peers window with countries, clients, progress and speeds](screenshots/peers.png) | ![The small Download File? window asking for a name and folder](screenshots/catch.png) |
+| **Console** | **Preferences** |
+| ![Console docked under the downloads, coloured by level](screenshots/console.png) | ![Preferences open on the Browser page](screenshots/preferences.png) |
+
+The app follows the system's light or dark style, or you can set one in Preferences → Appearance:
+
+![Aria2 GTK in the light style](screenshots/light.png)
+
 ## Features
 
 - **Downloads:** HTTP(S), FTP, Metalink, `.torrent` files and magnet links, in tabs for Downloading, Queued and Finished.
