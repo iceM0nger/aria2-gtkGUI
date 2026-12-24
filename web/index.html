@@ -322,8 +322,8 @@ td .two small { color: var(--dim); font-size: 11px; }
   <h2 id="filesTitle">Choose Files</h2>
   <div class="body">
     <div style="display:flex;gap:8px;align-items:center">
-      <button type="button" class="btn raised" id="fAll">All</button>
-      <button type="button" class="btn raised" id="fNone">None</button>
+      <label style="display:flex;gap:6px;align-items:center;cursor:pointer" title="Select or deselect every file">
+        <input type="checkbox" id="fMaster"> Select All</label>
       <span class="hint" id="fSum" style="margin-left:auto"></span></div>
     <div class="group" style="max-height:55vh;overflow:auto"><table><thead><tr><th style="width:34px"></th><th>File</th><th style="text-align:right">Size</th><th style="text-align:right">Done</th></tr></thead><tbody id="fBody"></tbody></table></div>
   </div>
@@ -985,14 +985,17 @@ function sumFiles() {
   rows.forEach(tr => { if (tr.querySelector("input").checked) { n++; size += parseSize(tr.children[2].textContent); } });
   $("#fSum").textContent = `${n} of ${rows.length} files · ${fmtSize(size)}`;
   $("#fOk").disabled = !n;
+  const m = $("#fMaster");
+  m.checked = rows.length > 0 && n === rows.length; m.indeterminate = n > 0 && n < rows.length;
+  m.disabled = !rows.length;
 }
 function parseSize(t) {   // only for the summary; reads back what fmtSize wrote
   const m = t.match(/([\d.,]+)\s*(bytes|kB|MB|GB|TB|PB)/); if (!m) return 0;
   const mult = { bytes: 1, kB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15 }[m[2]];
   return parseFloat(m[1].replace(/[^\d,.]/g, "").replace(",", ".")) * mult;
 }
-$("#fAll").onclick = () => { $("#fBody").querySelectorAll("input").forEach(c => c.checked = true); sumFiles(); };
-$("#fNone").onclick = () => { $("#fBody").querySelectorAll("input").forEach(c => c.checked = false); sumFiles(); };
+$("#fMaster").onchange = e => {   // from the dash state a click checks it: select all
+  $("#fBody").querySelectorAll("input").forEach(c => c.checked = e.target.checked); sumFiles(); };
 $("#filesDlg").addEventListener("close", async () => {
   if ($("#filesDlg").returnValue !== "ok" || !filesGid) return;
   const sel = [...$("#fBody").querySelectorAll("input")].filter(c => c.checked).map(c => c.dataset.i);

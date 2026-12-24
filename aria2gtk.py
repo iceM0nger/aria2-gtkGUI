@@ -2779,12 +2779,13 @@ class FileSelectDialog(Adw.Window):
                               css_classes=["heading"])
         search = Gtk.SearchEntry(placeholder_text="Filter files", hexpand=True)
         search.connect("search-changed", self.on_search)
-        all_btn = Gtk.Button(label="All", tooltip_text="Select all shown files")
-        all_btn.connect("clicked", lambda _b: self.set_all(True))
-        none_btn = Gtk.Button(label="None", tooltip_text="Deselect all shown files")
-        none_btn.connect("clicked", lambda _b: self.set_all(False))
-        tools = Gtk.Box(spacing=6)
-        for w in (search, all_btn, none_btn):
+        # one check for every shown file: ticked, empty, or a dash when only some are
+        self.master = Gtk.CheckButton(label="Select All", valign=Gtk.Align.CENTER,
+                                      tooltip_text="Select or deselect every shown file "
+                                                   "(Ctrl+A / Ctrl+Shift+A)")
+        self.master.connect("toggled", self.on_master)
+        tools = Gtk.Box(spacing=12)
+        for w in (self.master, search):
             tools.append(w)
 
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE,
@@ -2815,6 +2816,13 @@ class FileSelectDialog(Adw.Window):
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
                                            Gtk.CallbackAction.new(lambda *_: self.close())))
         self.add_controller(keys)
+        # capture phase: the list would eat Ctrl+A otherwise; the filter box keeps it
+        picks = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for trigger, active in (("<Control>a", True), ("<Control><Shift>a", False)):
+            picks.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(trigger),
+                Gtk.CallbackAction.new(lambda *_, a=active: self.pick_all_key(a))))
+        self.add_controller(picks)
         win.select_dialog = self
 
         rpc = win.rpc
@@ -2868,6 +2876,19 @@ class FileSelectDialog(Adw.Window):
     def on_search(self, entry):
         self.query = entry.get_text().strip().lower()
         self.listbox.invalidate_filter()
+        self.update_summary()
+
+    def pick_all_key(self, active):
+        if isinstance(self.get_focus(), Gtk.Text) or not self.rows:
+            return False  # typing in the filter: Ctrl+A selects its text
+        self.set_all(active)
+        return True
+
+    def on_master(self, check):
+        if self.bulk:
+            return
+        # from the dash state a click means "select all"; from ticked it means "none"
+        self.set_all(check.get_active() or check.get_inconsistent())
 
     def set_all(self, active):
         self.bulk = True
@@ -2884,6 +2905,13 @@ class FileSelectDialog(Adw.Window):
             f"{len(chosen)} of {len(self.rows)} files  ·  "
             f"{fmt_size(sum(r.size for r in chosen))} of {fmt_size(total)}")
         self.ok.set_sensitive(bool(chosen))
+        shown = [r for r in self.rows if self.query in r.rel_lower]
+        on = sum(r.check.get_active() for r in shown)
+        self.bulk = True
+        self.master.set_inconsistent(0 < on < len(shown))
+        self.master.set_active(bool(shown) and on == len(shown))
+        self.master.set_sensitive(bool(shown))
+        self.bulk = False
 
     def on_ok(self, _btn):
         spec = index_ranges(r.index for r in self.rows if r.check.get_active())

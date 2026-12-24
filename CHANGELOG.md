@@ -2,6 +2,12 @@
 
 All notable changes to Aria2 GTK. Dates are in YYYY-MM-DD.
 
+## [Unreleased]
+
+### Added
+- **Select All in Choose Files:** one checkbox selects or deselects every file, and shows a dash when only some are chosen. Ctrl+A and Ctrl+Shift+A do the same. With a filter typed, it changes only the files shown. The web UI has the checkbox too (without the shortcuts). It replaces the All and None buttons.
+- More screenshots in the README.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed
@@ -50,6 +56,7 @@ First release.
 - SourceForge downloads failing with 403; failed downloads no longer come back after a restart.
 - Crash on negative speeds reported by aria2.
 
+[Unreleased]: https://github.com/iceM0nger/aria2-gtkGUI/compare/v0.2.1...HEAD
 [0.2.1]: https://github.com/iceM0nger/aria2-gtkGUI/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/iceM0nger/aria2-gtkGUI/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/iceM0nger/aria2-gtkGUI/releases/tag/v0.1.0

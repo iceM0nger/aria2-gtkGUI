@@ -16,6 +16,10 @@ It starts its own private aria2c (JSON-RPC on a random localhost port, with a ra
 | **Console** | **Preferences** |
 | ![Console docked under the downloads, coloured by level](screenshots/console.png) | ![Preferences open on the Browser page](screenshots/preferences.png) |
 
+**Choose Files**, before a torrent starts:
+
+![Choose Files window with the Select All checkbox and a filter](screenshots/files.png)
+
 The app follows the system's light or dark style, or you can set one in Preferences → Appearance:
 
 ![Aria2 GTK in the light style](screenshots/light.png)
@@ -23,7 +27,7 @@ The app follows the system's light or dark style, or you can set one in Preferen
 ## Features
 
 - **Downloads:** HTTP(S), FTP, Metalink, `.torrent` files and magnet links, in tabs for Downloading, Queued and Finished.
-- **File choice:** pick which files of a torrent or magnet to download before it starts.
+- **File choice:** pick which files of a torrent or magnet to download before it starts. **Select All** ticks or clears every file at once (Ctrl+A / Ctrl+Shift+A), or only the ones that match the filter.
 - **Seeding:** keep finished torrents seeding, seed existing folders, and create new torrents (with `mktorrent`, or a built-in maker when it isn't installed). Seeding rows show the file count, total sent and share ratio.
 - **Broken magnet links:** links that can't work (a bad or missing info hash) are caught before they're added, with an explanation.
 - **Per-torrent speed limits:** right-click a row. Speeds show in Mbit/s too.
